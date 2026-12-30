@@ -13,8 +13,13 @@ clip:
   max_clips_per_video: 2
   width: 1080
   height: 1920
-  blur: 30
+  blur: 35
   burn_subtitles: true
+  subtitle_position: "lower_third"   # center-lower TikTok style
+  subtitle_box: false                # NO black box background
+  subtitle_highlight_color: "&H0000FFFF" # Yellow highlight for active word
+  aura_glow: true                    # glowing background effect
+  bg_music_volume: 0.18              # 18% volume for background track
 
 live:
   enabled: true
@@ -36,6 +41,6 @@ upload:
   description_footer: "\n\nFull video: {source_url}"
 
 run:
-  max_videos_per_run: 10
-  max_total_clips: 100
+  max_videos_per_run: 1
+  max_total_clips: 1
   first_run_backfill: false
