@@ -215,8 +215,6 @@ def write_srt(segments, clip_start, clip_end, path):
         f.write("\n".join(lines))
 
 def _make_phonk_bed(out_wav, dur):
-    """Generate a clean dark phonk-style sub-bass pulse bed if no music file is present."""
-    # 120 BPM sub-bass thump + low drone
     subprocess.run([
         "ffmpeg", "-y", "-f", "lavfi",
         "-i", f"sine=frequency=55:duration={dur:.2f}",
@@ -233,53 +231,40 @@ def make_clip(src, start, end, out_path, srt_path=None):
 
     work_dir = os.path.dirname(out_path)
 
-    # Copy SRT to safe local filename
-    subs_file = None
     if srt_path and c.get("burn_subtitles", True):
-        subs_file = os.path.join(work_dir, "subs.srt")
-        shutil.copyfile(srt_path, subs_file)
+        shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
 
-    margin_v = c.get("subtitle_margin_v", 90)
+    margin_v = c.get("subtitle_margin_v", 120)
     font_size = c.get("subtitle_font_size", 18)
+    wm_text = c.get("watermark_text", "")
+    wm_margin_v = c.get("watermark_margin_v", 46)
+    wm_font_size = c.get("watermark_font_size", 11)
 
-    # --- AURA EDIT FILTER CHAIN ---
-    # 1. Foreground: zoom-in ~1.18x to fill vertical screen (crop center), sharp lanczos, unsharp, saturate boost
-    # 2. Background: heavily blurred + aura screen-blend glow + darkened edges
-    # 3. Aura flash on start (0.25s white bloom ramp)
-    # 4. Subtitles anchored bottom with thick black outline, no box
     fg_scale_w = int(W * 1.18)
-    fc = (
-        f"[0:v]split=3[bg0][fg0][glow0];"
 
-        # Background: fill 1080x1920, heavy blur, darken + teal/purple aura grade
-        f"[bg0]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur=45:15,"
-        f"eq=brightness=-0.12:contrast=1.1:saturation=1.25,"
-        f"colorbalance=rs=-0.05:gs=-0.02:bs=0.08[bg];"
+    # Build filtergraph step-by-step with explicit labels so ffmpeg never complains
+    fc_parts = [
+        f"[0:v]split=3[bg0][fg0][glow0]",
+        (f"[bg0]scale={W}:{H}:force_original_aspect_ratio=increase,"
+         f"crop={W}:{H},boxblur=45:15,"
+         f"eq=brightness=-0.12:contrast=1.1:saturation=1.25,"
+         f"colorbalance=rs=-0.05:gs=-0.02:bs=0.08[bg]"),
+        (f"[glow0]scale={W}:{H}:force_original_aspect_ratio=increase,"
+         f"crop={W}:{H},boxblur=70:25,"
+         f"eq=brightness=0.05:saturation=1.6[glow]"),
+        (f"[fg0]scale={fg_scale_w}:-2:flags=lanczos,"
+         f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2,"
+         f"unsharp=5:5:1.0:3:3:0.5,"
+         f"eq=contrast=1.08:saturation=1.18:gamma=1.02[fg]"),
+        f"[bg][glow]blend=all_mode=screen:all_opacity=0.40[bg_aura]",
+        f"[bg_aura][fg]overlay=(W-w)/2:(H-h)/2[comp]",
+    ]
 
-        # Glow layer for aura
-        f"[glow0]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur=70:25,"
-        f"eq=brightness=0.05:saturation=1.6[glow];"
+    # Slow zoom + subtitles + watermark chained explicitly on [comp]
+    chain = f"[comp]zoompan=z='min(zoom+0.0004,1.06)':d=1:s={W}x{H}:fps=30"
 
-        # Foreground: scale up to fill width vertically (zoom crop center), sharpen, punch saturation
-        f"[fg0]scale={fg_scale_w}:-2:flags=lanczos,"
-        f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2,"
-        f"unsharp=5:5:1.0:3:3:0.5,"
-        f"eq=contrast=1.08:saturation=1.18:gamma=1.02[fg];"
-
-        # Screen blend aura glow over bg
-        f"[bg][glow]blend=all_mode=screen:all_opacity=0.40[bg_aura];"
-
-        # Overlay sharp foreground in middle
-        f"[bg_aura][fg]overlay=(W-w)/2:(H-h)/2[comp];"
-
-        # Subtle 1.04x slow zoom-in for motion
-        f"[comp]zoompan=z='min(zoom+0.0004,1.06)':d=1:s={W}x{H}:fps=30[zoomed]"
-    )
-
-    if subs_file:
-        fc += (
+    if srt_path and c.get("burn_subtitles", True):
+        chain += (
             f",subtitles=subs.srt:force_style="
             f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
@@ -287,11 +272,20 @@ def make_clip(src, start, end, out_path, srt_path=None):
             "BorderStyle=1,Outline=2.5,Shadow=1.5,"
             f"Alignment=2,MarginV={margin_v}'"
         )
-        # Note: Alignment=2 = bottom center; MarginV=90 keeps it safely above Shorts UI
 
-    fc += "[outv]"
+    if wm_text:
+        safe_wm = wm_text.replace(":", r"\:").replace("'", "")
+        chain += (
+            f",drawtext=text='{safe_wm}':"
+            f"fontcolor=white@0.75:fontsize={wm_font_size}:"
+            "box=1:boxcolor=black@0.35:boxborderw=6:"
+            f"x=(w-text_w)/2:y=h-{wm_margin_v}"
+        )
 
-    # --- AUDIO: Voice + optional phonk/music bed ---
+    chain += "[outv]"
+    fc_parts.append(chain)
+    fc = ";".join(fc_parts)
+
     bg_music = None
     for ext in [".mp3", ".m4a", ".wav"]:
         p = os.path.join(".", f"bg_music{ext}")
@@ -301,9 +295,10 @@ def make_clip(src, start, end, out_path, srt_path=None):
 
     cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
     audio_map = "0:a?"
+
     if bg_music:
         cmd += ["-stream_loop", "-1", "-i", bg_music]
-        vol = c.get("bg_music_volume", 0.25)
+        vol = c.get("bg_music_volume", 0.22)
         fc += (
             f";[0:a]volume=1.0[voice];"
             f"[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
@@ -315,7 +310,7 @@ def make_clip(src, start, end, out_path, srt_path=None):
         bed = os.path.join(work_dir, "phonk_bed.wav")
         _make_phonk_bed(bed, dur)
         cmd += ["-i", bed]
-        vol = c.get("bg_music_volume", 0.25)
+        vol = c.get("bg_music_volume", 0.22)
         fc += (
             f";[0:a]volume=1.0[voice];"
             f"[1:a]volume={vol}[music];"
