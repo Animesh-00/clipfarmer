@@ -1,0 +1,36 @@
+channels:
+  - handle: "HydraSZN"
+    name: "HydraSZN"
+  # - handle: "SomeOtherHandle"
+  #   name: "Some Other Channel"
+
+clip:
+  min_duration: 20
+  max_duration: 58
+  max_clips_per_video: 2
+  width: 1080
+  height: 1920
+  blur: 20
+  burn_subtitles: true
+
+live:
+  enabled: true
+
+llm:
+  openrouter_models:
+    - "meta-llama/llama-3.3-70b-instruct:free"
+    - "deepseek/deepseek-chat-v3-0324:free"
+    - "google/gemini-2.0-flash-exp:free"
+  groq_model: "llama-3.3-70b-versatile"
+  groq_whisper_model: "whisper-large-v3-turbo"
+
+upload:
+  privacy: "public"
+  category_id: "24"
+  title_suffix: " #shorts"
+  description_footer: "\n\nFull video: {source_url}"
+
+run:
+  max_videos_per_run: 2
+  max_total_clips: 2
+  first_run_backfill: false

@@ -1,0 +1,87 @@
+import os, shutil, tempfile, time
+from .config import CFG
+from . import state as st, monitor, media, ai, upload
+
+def process_video(video, state, budget):
+    work = tempfile.mkdtemp(prefix=f"cf_{video['id']}_")
+    try:
+        print(f"[*] processing {video['url']}")
+        src = media.download_video(video["url"], work)
+        mp3 = media.extract_audio(src, os.path.join(work, "audio.mp3"))
+        if os.path.getsize(mp3) > 24 * 1024 * 1024:
+            print("[!] audio too large, skipping")
+            return budget
+        segs = ai.transcribe(mp3)
+        if not segs:
+            print("[!] empty transcript")
+            return budget
+
+        c = CFG["clip"]
+        clips = ai.pick_highlights(
+            segs, video["title"], c["min_duration"], c["max_duration"],
+            min(c["max_clips_per_video"], budget),
+        ) or []
+        for i, cl in enumerate(clips):
+            if budget <= 0:
+                break
+            key = f"{video['id']}:{int(cl['start'])}:{int(cl['end'])}"
+            if key in state["uploaded_clips"]:
+                continue
+            srt = os.path.join(work, f"sub{i}.srt")
+            media.write_srt(segs, cl["start"], cl["end"], srt)
+            out = os.path.join(work, f"clip{i}.mp4")
+            media.make_clip(src, cl["start"], cl["end"], out, srt)
+
+            title = (cl.get("title") or cl.get("hook") or video["title"]) + CFG["upload"]["title_suffix"]
+            desc = (cl.get("summary", "") + CFG["upload"]["description_footer"]
+                    .format(source_url=video["url"]))
+            try:
+                vid = upload.upload(
+                    out, title, desc,
+                    privacy=CFG["upload"]["privacy"],
+                    category_id=CFG["upload"]["category_id"],
+                )
+                st.mark_clip(state, key)
+                st.save(state)
+                print(f"[+] uploaded {vid} — {title}")
+                budget -= 1
+                time.sleep(30)
+            except Exception as e:
+                print(f"[!] upload failed: {e}")
+                if "quotaExceeded" in str(e):
+                    print("[!] quota hit, ending run")
+                    budget = 0
+        return budget
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+def main():
+    state = st.load()
+    run = CFG["run"]
+    budget = run["max_total_clips"]
+    processed_videos = 0
+
+    if CFG["live"]["enabled"]:
+        for ch in CFG["channels"]:
+            live_id = monitor.live_video_id(ch["handle"])
+            if live_id:
+                print(f"[live] {ch['name']} is live: https://youtu.be/{live_id}")
+
+    for ch in CFG["channels"]:
+        if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
+            break
+        vids = monitor.new_videos(ch["handle"], state,
+                                  backfill=run["first_run_backfill"])
+        st.save(state)
+        for v in vids:
+            if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
+                break
+            budget = process_video(v, state, budget)
+            processed_videos += 1
+
+    state["initialized"] = True
+    st.save(state)
+    print(f"[done] budget left: {budget}")
+
+if __name__ == "__main__":
+    main()
