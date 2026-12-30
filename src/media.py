@@ -1,29 +1,5 @@
-import os, glob, subprocess
+import os, glob, subprocess, time
 from .config import CFG
-
-def _run_streaming(cmd, timeout=1800):
-    """Run a command and stream its output live to GitHub Actions logs."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    tail = []
-    try:
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                print(line, flush=True)
-                tail.append(line)
-                if len(tail) > 40:
-                    tail.pop(0)
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd[:3])}")
-    return proc.returncode, "\n".join(tail)
 
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
@@ -34,7 +10,8 @@ def download_video(url, out_dir):
         "-f", "bv*+ba/b",
         "--merge-output-format", "mp4",
         "--no-warnings",
-        "--newline",
+        "--quiet",
+        "--no-progress",
         "--force-ipv4",
         "--retries", "5",
         "--fragment-retries", "5",
@@ -47,11 +24,12 @@ def download_video(url, out_dir):
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
         cmd += ["--cookies", "cookies.txt"]
 
-    print(f"[yt-dlp] downloading {url}", flush=True)
-    code, tail = _run_streaming(cmd + [url], timeout=1800)
+    print(f"[media] ⬇️  Downloading source video...", flush=True)
+    t0 = time.time()
+    r = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=1800)
 
-    if code != 0:
-        raise RuntimeError(f"yt-dlp failed: {tail[-500:]}")
+    if r.returncode != 0:
+        raise RuntimeError(f"yt-dlp failed: {r.stderr[-500:]}")
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
@@ -60,14 +38,19 @@ def download_video(url, out_dir):
             raise RuntimeError("yt-dlp finished but no source file was created")
         mp4 = candidates[0]
 
+    size_mb = os.path.getsize(mp4) / (1024 * 1024)
+    print(f"[media] ✅ Downloaded {size_mb:.1f} MB in {time.time() - t0:.1f}s", flush=True)
     return mp4
 
 def extract_audio(video_path, out_mp3):
+    print("[media] 🎧 Extracting audio for Whisper...", flush=True)
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000",
          "-b:a", "32k", out_mp3],
         check=True, capture_output=True,
     )
+    size_mb = os.path.getsize(out_mp3) / (1024 * 1024)
+    print(f"[media] ✅ Audio ready ({size_mb:.2f} MB)", flush=True)
     return out_mp3
 
 def _fmt(t):
@@ -108,6 +91,10 @@ def write_srt(segments, clip_start, clip_end, path):
 def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
+    dur = end - start
+    print(f"[media] 🎬 Rendering vertical clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    t0 = time.time()
+
     fc = (
         f"[0:v]split[bg][fg];"
         f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
@@ -126,7 +113,7 @@ def make_clip(src, start, end, out_path, srt_path=None):
     fc += "[outv]"
     subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
-         "-t", f"{end - start:.3f}",
+         "-t", f"{dur:.3f}",
          "-filter_complex", fc,
          "-map", "[outv]", "-map", "0:a?",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
@@ -135,4 +122,6 @@ def make_clip(src, start, end, out_path, srt_path=None):
          out_path],
         check=True, capture_output=True,
     )
+    size_mb = os.path.getsize(out_path) / (1024 * 1024)
+    print(f"[media] ✅ Clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
     return out_path
