@@ -27,9 +27,22 @@ def _json_from(text):
         raise ValueError(f"No JSON found: {text[:200]}")
     s = min(starts)
     e = max(text.rfind("]"), text.rfind("}"))
-    if e <= s:
-        raise ValueError(f"Malformed JSON: {text[:200]}")
-    return json.loads(text[s:e + 1])
+    if e > s:
+        try:
+            return json.loads(text[s:e + 1])
+        except Exception:
+            pass
+    # Recovery for truncated JSON: find complete clip objects inside {"clips":[...]}
+    objs = re.findall(r'\{[^{}]*"start"\s*:\s*[0-9.]+[^{}]*\}', text)
+    recovered = []
+    for o in objs:
+        try:
+            recovered.append(json.loads(o))
+        except Exception:
+            pass
+    if recovered:
+        return {"clips": recovered}
+    raise ValueError(f"Malformed JSON: {text[:200]}")
 
 def _chat(url, headers, model, system, user, timeout=180):
     r = requests.post(url, headers=headers, timeout=timeout, json={
@@ -167,7 +180,7 @@ If nothing qualifies: {{"clips": []}}."""
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
 
-    MAX_SEGS_PER_WINDOW = 80
+    MAX_SEGS_PER_WINDOW = 40
     all_candidates = []
     total_windows = (len(segments) + MAX_SEGS_PER_WINDOW - 1) // MAX_SEGS_PER_WINDOW
 
@@ -185,7 +198,7 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
             except Exception as e:
                 print(f"[ai] window {w_idx + 1} attempt {attempt+1} failed: {e}", flush=True)
                 time.sleep(12)
-        time.sleep(8)
+        time.sleep(6)
 
     all_candidates.sort(key=lambda c: int(c.get("score", 0)), reverse=True)
     final = all_candidates[:n]
