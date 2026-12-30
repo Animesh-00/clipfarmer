@@ -32,9 +32,18 @@ llm:
     - "openai/gpt-oss-120b"
   groq_whisper_model: "whisper-large-v3"
 
+  # Use explicit small/fast free models instead of broken auto-router
   openrouter_models:
-    - "openrouter/free"
-  openrouter_auto: true
+    - "meta-llama/llama-3.3-70b-instruct:free"
+    - "qwen/qwen-2.5-72b-instruct:free"
+    - "google/gemma-2-9b-it:free"
+  openrouter_auto: false
+
+  # Max windows to inspect per video (prevents 151-call TPD wipeout)
+  max_windows: 6
+  segments_per_window: 80
+  # Stop trying Groq after first daily-limit (TPD) hit
+  stop_on_tpd: true
 
   generic_fallback:
     enabled: false
