@@ -15,24 +15,25 @@ clip:
   height: 1920
   blur: 35
   burn_subtitles: true
-  subtitle_position: "lower_third"   # center-lower TikTok style
-  subtitle_box: false                # NO black box background
-  subtitle_highlight_color: "&H0000FFFF" # Yellow highlight for active word
-  aura_glow: true                    # glowing background effect
-  bg_music_volume: 0.18              # 18% volume for background track
+  bg_music_volume: 0.18
 
 live:
   enabled: true
 
 llm:
-  openrouter_models:
-    - "nvidia/nemotron-3-ultra-550b-a55b:free"
-    - "google/gemma-4-31b-it:free"
-    - "z-ai/glm-5.3:free"
-    - "openrouter/free"
+  # Groq primary (free tier)
   groq_model: "openai/gpt-oss-120b"
-  groq_fallback_model: "openai/gpt-oss-20b"
-  groq_whisper_model: "whisper-large-v3-turbo"
+  groq_fallback_models:
+    - "qwen/qwen3-32b"
+    - "openai/gpt-oss-20b"
+  groq_whisper_model: "whisper-large-v3"
+
+  # OpenRouter backup (free models only — must end in :free)
+  openrouter_models:
+    - "deepseek/deepseek-r1-distill-llama-70b:free"
+    - "qwen/qwen-2.5-72b-instruct:free"
+    - "meta-llama/llama-4-maverick:free"
+    - "openrouter/free"
 
 upload:
   privacy: "public"
