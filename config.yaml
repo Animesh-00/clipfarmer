@@ -1,7 +1,10 @@
 channels:
   - handle: "MrBeast"
     name: "MrBeast"
-
+  - handle: "hydraszn"
+    name: "hydraszn"
+  - handle: "ishowspeed"
+    name: "ishoespeed"
 download_height: 720
 
 clip:
