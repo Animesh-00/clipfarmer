@@ -32,7 +32,8 @@ jobs:
         run: |
           pip install -U "yt-dlp[default]"
           pip install feedparser requests PyYAML
-
+      - name: Install ytagent fallback
+        run: pip install ytagent-cli
       - name: Setup Deno (JS runtime for yt-dlp)
         uses: denoland/setup-deno@v2
         with:
@@ -45,8 +46,6 @@ jobs:
           else
             : > cookies.txt
           fi
-      - name: Install ytagent fallback
-        run: pip install ytagent-cli
       - name: Run ClipFarmer
         env:
           PYTHONUNBUFFERED: "1"
