@@ -13,13 +13,9 @@ def _duration(path):
         return 0.0
 
 def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
-    """Run cmd, stream output, parse yt-dlp progress, print heartbeat if quiet."""
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
     )
     tail = []
     last_pct = -1
@@ -61,7 +57,6 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
         elif line.startswith("ERROR"):
             print(f"[media] ❌ {line[:200]}", flush=True)
 
-    # Wait with heartbeat in case child hangs
     while proc.poll() is None:
         time.sleep(2)
         if time.time() - last_line_time > 10:
@@ -115,7 +110,26 @@ def download_video(url, out_dir):
         last_err = tail[-500:]
         print(f"[media] ✖ client={client} failed in {elapsed:.1f}s: {last_err[:200]}", flush=True)
     else:
-        raise RuntimeError(f"yt-dlp failed on all clients: {last_err}")
+        # Third-party fallback (Cobalt API) when YouTube bot-checks all clients
+        print("[media] ⚠️ all yt-dlp clients failed, trying public Cobalt API fallback...", flush=True)
+        import requests
+        for api in ["https://api.cobalt.tools/api/json", "https://co.wuk.sh/api/json"]:
+            try:
+                r = requests.post(api, json={"url": url, "vQuality": "720"}, timeout=60,
+                                  headers={"Accept": "application/json", "Content-Type": "application/json"})
+                if r.ok and "url" in r.json():
+                    mp4_url = r.json()["url"]
+                    mp4 = os.path.join(out_dir, "source.mp4")
+                    print(f"[media] ⬇️ downloading from Cobalt fallback...", flush=True)
+                    with requests.get(mp4_url, stream=True, timeout=300) as dl:
+                        with open(mp4, "wb") as f:
+                            for chunk in dl.iter_content(1024 * 64):
+                                f.write(chunk)
+                    print("[media] ✅ Cobalt fallback succeeded", flush=True)
+                    return mp4
+            except Exception as e:
+                print(f"[media] Cobalt fallback failed: {e}", flush=True)
+        raise RuntimeError(f"yt-dlp failed on all clients & fallbacks: {last_err}")
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
@@ -167,17 +181,16 @@ def _fmt(t):
     m, s = divmod(rem, 60)
     return f"{int(h):02d}:{int(m):02d}:{s:06.3f}".replace(".", ",")
 
-def _chunk(text, max_chars=24):
+def _chunk_words(text, words_per_cue=4):
     words = text.split()
-    out, cur = [], ""
+    out, cur = [], []
     for w in words:
-        if len(cur) + len(w) + 1 > max_chars and cur:
-            out.append(cur.strip())
-            cur = w
-        else:
-            cur += " " + w
-    if cur.strip():
-        out.append(cur.strip())
+        cur.append(w)
+        if len(cur) >= words_per_cue:
+            out.append(" ".join(cur))
+            cur = []
+    if cur:
+        out.append(" ".join(cur))
     return out or [text]
 
 def write_srt(segments, clip_start, clip_end, path):
@@ -186,12 +199,12 @@ def write_srt(segments, clip_start, clip_end, path):
         s, e = max(seg["start"], clip_start), min(seg["end"], clip_end)
         if e - s < 0.05:
             continue
-        chunks = _chunk(seg["text"], max_chars=24)
+        chunks = _chunk_words(seg["text"], words_per_cue=4)
         step = (e - s) / len(chunks)
         for i, ch in enumerate(chunks):
             cs, ce = s + i * step, s + (i + 1) * step
             lines.append(
-                f"{idx}\n{_fmt(cs - clip_start)} --> {_fmt(ce - clip_start)}\n{ch}\n"
+                f"{idx}\n{_fmt(cs - clip_start)} --> {_fmt(ce - clip_start)}\n{ch.upper()}\n"
             )
             idx += 1
     with open(path, "w") as f:
@@ -201,39 +214,72 @@ def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
     dur = end - start
-    print(f"[media] 🎬 Rendering clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    print(f"[media] 🎬 Rendering fancy clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
+    # Background: blurred + aura glow effect (larger blurred layer, screen blend feel)
+    # Foreground: sharp vertical crop with subtle zoom-in motion
     fc = (
-        f"[0:v]split[bg][fg];"
-        f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur=30:10,eq=brightness=-0.08:saturation=0.85[bg];"
-        f"[fg]scale={W}:-2:flags=lanczos,unsharp=5:5:0.8:3:3:0.4[fg];"
-        f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
+        f"[0:v]split=3[bg_raw][fg][glow_raw];"
+        # Blurred background
+        f"[bg_raw]scale={W}:{H}:force_original_aspect_ratio=increase,"
+        f"crop={W}:{H},boxblur=35:12,eq=brightness=-0.10:saturation=0.85[bg];"
+        # Aura glow layer (scaled up + heavy blur)
+        f"[glow_raw]scale=iw*1.2:ih*1.2,boxblur=60:20,colorchannelmixer=rr=1.2:gg=1.1:bb=1.3[glow];"
+        # Sharp foreground scaled to fit width
+        f"[fg]scale={W}:-2:flags=lanczos,unsharp=5:5:0.9:3:3:0.4[fg_scaled];"
+        # Composite background + glow + foreground
+        f"[bg][glow]blend=all_mode=screen:all_opacity=0.35[bg_aura];"
+        f"[bg_aura][fg_scaled]overlay=(W-w)/2:(H-h)/2"
     )
+
     if srt_path and c.get("burn_subtitles", True):
         safe = srt_path.replace(":", r"\:")
+        # No box background (BorderStyle=1), thick outline, positioned lower-third
         fc += (
             f",subtitles={safe}:force_style="
-            "'FontName=DejaVu Sans,FontSize=18,Bold=1,"
+            "'FontName=DejaVu Sans,FontSize=16,Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BackColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,"
-            "Alignment=2,MarginV=140'"
+            "BorderStyle=1,Outline=2.5,Shadow=1,"
+            "Alignment=2,MarginV=260'"
         )
+
     fc += "[outv]"
 
+    # Optional background music mix
+    bg_music = None
+    for ext in [".mp3", ".m4a", ".wav"]:
+        p = os.path.join(".", f"bg_music{ext}")
+        if os.path.exists(p):
+            bg_music = p
+            break
+
+    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
+    if bg_music:
+        cmd += ["-stream_loop", "-1", "-i", bg_music]
+        fc += (
+            f";[0:a]volume=1.0[voice];"
+            f"[1:a]volume={c.get('bg_music_volume', 0.18)},atrim=0:{dur:.3f}[music];"
+            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        )
+        audio_map = "[aout]"
+    else:
+        audio_map = "0:a?"
+
+    cmd += [
+        "-t", f"{dur:.3f}",
+        "-filter_complex", fc,
+        "-map", "[outv]", "-map", audio_map,
+        "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+        "-profile:v", "high", "-level", "4.2",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        out_path,
+    ]
+
     proc = subprocess.Popen(
-        ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
-         "-t", f"{dur:.3f}",
-         "-filter_complex", fc,
-         "-map", "[outv]", "-map", "0:a?",
-         "-c:v", "libx264", "-preset", "slow", "-crf", "18",
-         "-profile:v", "high", "-level", "4.2",
-         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-         "-progress", "pipe:1", "-nostats",
-         out_path],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
     )
     last_pct = -1
