@@ -3,6 +3,7 @@ from .config import CFG
 from . import state as st, monitor, media, ai, upload
 
 def _duration(path):
+    """Return video/audio duration in seconds using ffprobe."""
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -19,17 +20,19 @@ def process_video(video, state, budget):
         print(f"[*] processing {video['url']}", flush=True)
         src = media.download_video(video["url"], work)
 
+        # Skip YouTube Shorts / very short clips (< 3 minutes)
         dur = _duration(src)
         if 0 < dur < 180:
             print(f"[!] skipping short video ({dur:.1f}s < 180s)", flush=True)
             return budget
 
-        mp3 = media.extract_audio(src, os.path.join(work, "audio.mp3"))
-        if os.path.getsize(mp3) > 24 * 1024 * 1024:
-            print("[!] audio too large, skipping", flush=True)
+        # Extract audio in chunks so Groq Whisper 25 MB limit is never hit
+        chunks = media.extract_audio_chunks(src, work)
+        if not chunks:
+            print("[!] no audio chunks produced, skipping", flush=True)
             return budget
 
-        segs = ai.transcribe(mp3)
+        segs = ai.transcribe(chunks)
         if not segs:
             print("[!] empty transcript", flush=True)
             return budget
@@ -46,14 +49,22 @@ def process_video(video, state, budget):
             key = f"{video['id']}:{int(cl['start'])}:{int(cl['end'])}"
             if key in state["uploaded_clips"]:
                 continue
+
             srt = os.path.join(work, f"sub{i}.srt")
             media.write_srt(segs, cl["start"], cl["end"], srt)
+
             out = os.path.join(work, f"clip{i}.mp4")
             media.make_clip(src, cl["start"], cl["end"], out, srt)
 
-            title = (cl.get("title") or cl.get("hook") or video["title"]) + CFG["upload"]["title_suffix"]
-            desc = (cl.get("summary", "") + CFG["upload"]["description_footer"]
-                    .format(source_url=video["url"]))
+            title = (
+                (cl.get("title") or cl.get("hook") or video["title"])
+                + CFG["upload"]["title_suffix"]
+            )
+            desc = (
+                cl.get("summary", "")
+                + CFG["upload"]["description_footer"].format(source_url=video["url"])
+            )
+
             try:
                 vid = upload.upload(
                     out, title, desc,
@@ -70,6 +81,7 @@ def process_video(video, state, budget):
                 if "quotaExceeded" in str(e):
                     print("[!] quota hit, ending run", flush=True)
                     budget = 0
+
         return budget
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -80,6 +92,7 @@ def main():
     budget = run["max_total_clips"]
     processed_videos = 0
 
+    # 1. Check live streams (informational)
     if CFG["live"]["enabled"]:
         for ch in CFG["channels"]:
             try:
@@ -89,9 +102,11 @@ def main():
             except Exception as e:
                 print(f"[!] live check failed for {ch['handle']}: {e}", flush=True)
 
+    # 2. Process new long-form videos from channels
     for ch in CFG["channels"]:
         if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
             break
+
         try:
             vids = monitor.new_videos(
                 ch["handle"], state,
