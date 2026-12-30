@@ -26,9 +26,25 @@ def _chat(url, headers, model, system, user, timeout=180):
 
 def llm(system, user):
     errors = []
+
+    # --- 1. Groq primary ---
+    groq_models = [CFG["llm"]["groq_model"]]
+    if CFG["llm"].get("groq_fallback_model"):
+        groq_models.append(CFG["llm"]["groq_fallback_model"])
+
+    for model in groq_models:
+        try:
+            print(f"[ai] Groq primary: {model}", flush=True)
+            return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
+                         model, system, user)
+        except Exception as e:
+            print(f"[ai] Groq failed ({model}): {e}", flush=True)
+            errors.append(f"groq/{model}: {e}")
+
+    # --- 2. OpenRouter backup (free models only) ---
     for model in CFG["llm"]["openrouter_models"]:
         try:
-            print(f"[ai] trying OpenRouter: {model}", flush=True)
+            print(f"[ai] OpenRouter backup: {model}", flush=True)
             return _chat(OR_URL, {
                 "Authorization": f"Bearer {ORKEY}",
                 "HTTP-Referer": "https://github.com/",
@@ -37,15 +53,6 @@ def llm(system, user):
         except Exception as e:
             print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
-
-    for model in [CFG["llm"]["groq_model"], "llama-3.1-8b-instant", "gemma2-9b-it"]:
-        try:
-            print(f"[ai] trying Groq: {model}", flush=True)
-            return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
-                         model, system, user)
-        except Exception as e:
-            print(f"[ai] Groq failed ({model}): {e}", flush=True)
-            errors.append(f"groq/{model}: {e}")
 
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
