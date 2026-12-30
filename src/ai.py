@@ -6,13 +6,9 @@ GROQ_URL   = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_AUDIO = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 def _safe_content(resp):
-    """Extract message content safely; handle None or tool_calls."""
     msg = resp["choices"][0].get("message", {})
-    content = msg.get("content")
-    if not content:
-        # Some providers put text in reasoning or refusal
-        content = msg.get("reasoning_content") or msg.get("refusal") or ""
-    return (content or "").strip()
+    content = msg.get("content") or msg.get("reasoning_content") or msg.get("refusal") or ""
+    return content.strip()
 
 def _json_from(text):
     if not text:
@@ -21,29 +17,25 @@ def _json_from(text):
     if text.startswith("```"):
         parts = text.split("```", 2)
         if len(parts) >= 2:
-            text = parts[1]
-            text = re.sub(r"^json\s*", "", text)
-    # Try direct parse first
+            text = re.sub(r"^json\s*", "", parts[1])
     try:
         return json.loads(text)
     except Exception:
         pass
-    # Find first JSON array or object
     starts = [i for i in (text.find("["), text.find("{")) if i != -1]
     if not starts:
-        raise ValueError(f"No JSON found in response: {text[:200]}")
+        raise ValueError(f"No JSON found: {text[:200]}")
     s = min(starts)
     e = max(text.rfind("]"), text.rfind("}"))
     if e <= s:
-        raise ValueError(f"Malformed JSON bounds: {text[:200]}")
+        raise ValueError(f"Malformed JSON: {text[:200]}")
     return json.loads(text[s:e + 1])
 
 def _chat(url, headers, model, system, user, timeout=180):
     r = requests.post(url, headers=headers, timeout=timeout, json={
         "model": model,
         "temperature": 0.3,
-        "max_tokens": 1024,
-        "response_format": {"type": "json_object"},
+        "max_tokens": 2048,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -136,43 +128,26 @@ def transcribe(chunks):
     return all_segs
 
 SYSTEM = (
-    "You are an elite short-form video editor. You ONLY pick moments that make 100% sense "
-    "as a standalone clip, with a strong hook in the first 3 seconds, a clear mini-story or payoff, "
-    "and zero dependence on earlier context. Score each candidate 1-10. Only return clips scored >= 7. "
-    "You MUST respond with a JSON object: {\"clips\": [ ... ]}. No markdown, no extra text."
+    "You are an elite short-form video editor. Pick moments that make 100% sense as standalone clips "
+    "with a strong hook in the first 3 seconds and a clear payoff. Score each 1-10 and keep only >= 7. "
+    "Respond with valid JSON only: {\"clips\": [{\"start\": 0, \"end\": 25, \"score\": 8, "
+    "\"hook\": \"...\", \"title\": \"...\", \"summary\": \"...\"}]}. No markdown."
 )
 
 def _pick_from_window(segments, source_title, min_s, max_s, n):
-    transcript = "\n".join(
-        f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments
-    )
-    user = f"""Source video title: {source_title}
+    transcript = "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments)
+    user = f"""Source video: {source_title}
 
 Transcript:
 {transcript}
 
-Pick at most {n} clips. Each clip MUST be self-contained. Duration between {min_s}-{max_s}s.
-
-Return JSON:
-{{"clips": [
-  {{"start": 0.0, "end": 30.0, "score": 8, "hook": "...", "title": "...", "summary": "..."}}
-]}}
-
-Rules:
-- Drop anything scored below 7.
-- Reject intros, outros, ads, mid-conversation fragments.
-- If nothing qualifies, return {{"clips": []}}.
-"""
+Pick up to {n} clips, duration {min_s}-{max_s}s, self-contained only.
+Return JSON: {{"clips": [{{"start": 0.0, "end": 25.0, "score": 8, "hook": "...", "title": "...", "summary": "..."}}]}}
+If nothing qualifies: {{"clips": []}}."""
     raw = llm(SYSTEM, user)
     parsed = _json_from(raw)
 
-    if isinstance(parsed, dict):
-        clips = parsed.get("clips", [])
-    elif isinstance(parsed, list):
-        clips = parsed
-    else:
-        clips = []
-
+    clips = parsed.get("clips", []) if isinstance(parsed, dict) else parsed if isinstance(parsed, list) else []
     good = []
     for cl in clips:
         try:
