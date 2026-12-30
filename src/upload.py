@@ -1,6 +1,6 @@
 import os, requests
 
-TOKEN_URL  = "https://oauth2.googleapis.com/token"
+TOKEN_URL   = "https://oauth2.googleapis.com/token"
 UPLOAD_INIT = "https://www.googleapis.com/upload/youtube/v3/videos"
 
 def _token():
