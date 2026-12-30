@@ -31,7 +31,6 @@ def download_video(url, out_dir):
 
     base = [
         "yt-dlp",
-        "-f", "bv*[height<=1080]+ba/b[height<=1080]",
         "--merge-output-format", "mp4",
         "--no-warnings",
         "--newline",
@@ -46,22 +45,34 @@ def download_video(url, out_dir):
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
         base += ["--cookies", "cookies.txt"]
 
-    # Attempt 1: default client (or with cookies if present)
-    print(f"[yt-dlp] downloading {url}", flush=True)
-    code, tail = _run_streaming(base + [url], timeout=1800)
+    # Try multiple format selectors + clients, from best quality to most compatible.
+    # The ' / ' syntax is yt-dlp's native format fallback.
+    attempts = [
+        # 1. Default clients, best video + audio <= 1080p
+        ["-f", "bv*[height<=1080]+ba/b[height<=1080]"],
+        # 2. Default clients, best available (any resolution)
+        ["-f", "bv*+ba/b"],
+        # 3. Android client with broad format fallback
+        ["--extractor-args", "youtube:player_client=android", "-f", "bv*+ba/b"],
+        # 4. Web embedded client with most compatible fallback
+        ["--extractor-args", "youtube:player_client=web_embedded", "-f", "best[ext=mp4]/best"],
+        # 5. TV client, no explicit format (let yt-dlp choose)
+        ["--extractor-args", "youtube:player_client=tv"],
+        # 6. Android VR client, no explicit format
+        ["--extractor-args", "youtube:player_client=android_vr"],
+    ]
 
-    if code != 0:
-        print(f"[yt-dlp] first attempt failed, retrying with embedded/VR clients...", flush=True)
-        retry = base + [
-            "--extractor-args",
-            "youtube:player_client=android_vr,web_embedded,tv"
-        ] + [url]
-        code, tail = _run_streaming(retry, timeout=1800)
+    for i, extra in enumerate(attempts, 1):
+        cmd = base + extra + [url]
+        print(f"[yt-dlp] attempt {i}/{len(attempts)}: {' '.join(extra)}", flush=True)
+        code, tail = _run_streaming(cmd, timeout=1800)
+        if code == 0:
+            print(f"[yt-dlp] attempt {i} succeeded", flush=True)
+            break
+        print(f"[yt-dlp] attempt {i} failed, trying next...", flush=True)
+    else:
+        raise RuntimeError(f"yt-dlp failed on all attempts: {tail[-500:]}")
 
-    if code != 0:
-        raise RuntimeError(f"yt-dlp failed: {tail[-500:]}")
-
-    # Locate resulting file (handles .mp4 or other merged extension)
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
         candidates = glob.glob(os.path.join(out_dir, "source.*"))
