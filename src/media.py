@@ -215,70 +215,56 @@ def write_srt(segments, clip_start, clip_end, path):
             idx += 1
     with open(path, "w") as f:
         f.write("\n".join(lines))
-
 def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
     dur = end - start
-    print(f"[media] 🎬 Rendering fancy clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    print(f"[media] 🎬 Rendering clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
+    # Simple, reliable filter chain: blurred bg + sharp fg
     fc = (
-        f"[0:v]split=3[bg_raw][fg][glow_raw];"
-        f"[bg_raw]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur=35:12,eq=brightness=-0.10:saturation=0.85[bg];"
-        f"[glow_raw]scale=iw*1.2:ih*1.2,boxblur=60:20,colorchannelmixer=rr=1.2:gg=1.1:bb=1.3[glow];"
-        f"[fg]scale={W}:-2:flags=lanczos,unsharp=5:5:0.9:3:3:0.4[fg_scaled];"
-        f"[bg][glow]blend=all_mode=screen:all_opacity=0.35[bg_aura];"
-        f"[bg_aura][fg_scaled]overlay=(W-w)/2:(H-h)/2"
+        f"[0:v]split[bg][fg];"
+        f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
+        f"crop={W}:{H},boxblur=35:12,eq=brightness=-0.08:saturation=0.9[bg];"
+        f"[fg]scale={W}:-2:flags=lanczos[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
     )
 
     if srt_path and c.get("burn_subtitles", True):
-        safe = srt_path.replace(":", r"\:")
+        # Copy SRT to a safe filename to avoid escaping issues
+        safe_srt = os.path.join(os.path.dirname(out_path), "subs.srt")
+        if os.path.abspath(srt_path) != os.path.abspath(safe_srt):
+            import shutil
+            shutil.copyfile(srt_path, safe_srt)
+        # Use relative-ish path; avoid colons
         fc += (
-            f",subtitles={safe}:force_style="
+            f",subtitles=subs.srt:force_style="
             "'FontName=DejaVu Sans,FontSize=16,Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BorderStyle=1,Outline=2.5,Shadow=1,"
+            "BorderStyle=1,Outline=2,Shadow=1,"
             "Alignment=2,MarginV=260'"
         )
+
     fc += "[outv]"
 
-    bg_music = None
-    for ext in [".mp3", ".m4a", ".wav"]:
-        p = os.path.join(".", f"bg_music{ext}")
-        if os.path.exists(p):
-            bg_music = p
-            break
-
-    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
-    if bg_music:
-        cmd += ["-stream_loop", "-1", "-i", bg_music]
-        fc += (
-            f";[0:a]volume=1.0[voice];"
-            f"[1:a]volume={c.get('bg_music_volume', 0.18)},atrim=0:{dur:.3f}[music];"
-            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
-        audio_map = "[aout]"
-    else:
-        audio_map = "0:a?"
-
-    cmd += [
+    cmd = [
+        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
         "-t", f"{dur:.3f}",
         "-filter_complex", fc,
-        "-map", "[outv]", "-map", audio_map,
-        "-c:v", "libx264", "-preset", "slow", "-crf", "18",
-        "-profile:v", "high", "-level", "4.2",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-map", "[outv]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-c:a", "aac", "-b:a", "160k",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-progress", "pipe:1", "-nostats",
         out_path,
     ]
 
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, cwd=os.path.dirname(out_path),
     )
+
     last_pct = -1
     for line in proc.stdout:
         line = line.strip()
@@ -294,8 +280,12 @@ def make_clip(src, start, end, out_path, srt_path=None):
                     last_pct = pct
             except Exception:
                 pass
+
+    stderr = proc.stderr.read()
     proc.wait()
+
     if proc.returncode != 0:
+        print(f"[media] ffmpeg stderr:\n{stderr[-800:]}", flush=True)
         raise RuntimeError("ffmpeg clip rendering failed")
 
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
