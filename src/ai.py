@@ -1,4 +1,4 @@
-import json, re, requests
+import json, os, re, requests
 from .config import CFG, GROQ, ORKEY
 
 OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
@@ -26,21 +26,20 @@ def _chat(url, headers, model, system, user, timeout=180):
 
 def llm(system, user):
     errors = []
-    # Groq primary
     for model in [CFG["llm"]["groq_model"], CFG["llm"].get("groq_fallback_model")]:
         if not model:
             continue
         try:
-            print(f"[ai] Groq: {model}", flush=True)
+            print(f"[ai] Groq primary: {model}", flush=True)
             return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
                          model, system, user)
         except Exception as e:
             print(f"[ai] Groq failed ({model}): {e}", flush=True)
             errors.append(f"groq/{model}: {e}")
-    # OpenRouter backup (free models)
+
     for model in CFG["llm"]["openrouter_models"]:
         try:
-            print(f"[ai] OpenRouter: {model}", flush=True)
+            print(f"[ai] OpenRouter backup: {model}", flush=True)
             return _chat(OR_URL, {
                 "Authorization": f"Bearer {ORKEY}",
                 "HTTP-Referer": "https://github.com/",
@@ -49,16 +48,17 @@ def llm(system, user):
         except Exception as e:
             print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
+
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
 def transcribe(chunks):
-    """Transcribe a list of {'path': ..., 'start': ...} chunks."""
     print(f"[ai] transcribing {len(chunks)} audio chunk(s)...", flush=True)
     all_segs = []
-    for ch in chunks:
+    for idx, ch in enumerate(chunks, 1):
         path = ch["path"]
         offset = ch.get("start", 0.0)
-        print(f"[ai] sending {os.path.basename(path)} (offset {offset:.0f}s)...", flush=True)
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        print(f"[ai] chunk {idx}/{len(chunks)} ({size_mb:.2f} MB, offset {offset:.0f}s)...", flush=True)
         with open(path, "rb") as f:
             r = requests.post(
                 GROQ_AUDIO,
@@ -80,8 +80,10 @@ def transcribe(chunks):
                 "end": s["end"] + offset,
                 "text": s["text"].strip(),
             })
+        print(f"[ai] chunk {idx}/{len(chunks)} done ({len(data.get('segments', []))} segments)", flush=True)
+
     all_segs.sort(key=lambda x: x["start"])
-    print(f"[ai] transcript done: {len(all_segs)} segments", flush=True)
+    print(f"[ai] transcript complete: {len(all_segs)} segments", flush=True)
     return all_segs
 
 SYSTEM = (
@@ -93,7 +95,15 @@ SYSTEM = (
 
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
-    transcript = "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments)
+    # Cap transcript length so we don't blow token limits on long podcasts
+    max_segs = 600
+    if len(segments) > max_segs:
+        print(f"[ai] transcript has {len(segments)} segments, trimming to {max_segs}", flush=True)
+        segments = segments[:max_segs]
+
+    transcript = "\n".join(
+        f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments
+    )
     user = f"""Video title: {source_title}
 
 Transcript:
