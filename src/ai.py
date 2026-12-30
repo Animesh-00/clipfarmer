@@ -5,43 +5,60 @@ OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_URL   = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_AUDIO = "https://api.groq.com/openai/v1/audio/transcriptions"
 
+def _safe_content(resp):
+    """Extract message content safely; handle None or tool_calls."""
+    msg = resp["choices"][0].get("message", {})
+    content = msg.get("content")
+    if not content:
+        # Some providers put text in reasoning or refusal
+        content = msg.get("reasoning_content") or msg.get("refusal") or ""
+    return (content or "").strip()
+
 def _json_from(text):
+    if not text:
+        raise ValueError("Empty LLM response")
     text = text.strip()
     if text.startswith("```"):
-        text = text.split("```", 2)[1]
-        text = re.sub(r"^json\s*", "", text)
-    s = min([i for i in (text.find("["), text.find("{")) if i != -1], default=0)
+        parts = text.split("```", 2)
+        if len(parts) >= 2:
+            text = parts[1]
+            text = re.sub(r"^json\s*", "", text)
+    # Try direct parse first
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    # Find first JSON array or object
+    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
+    if not starts:
+        raise ValueError(f"No JSON found in response: {text[:200]}")
+    s = min(starts)
     e = max(text.rfind("]"), text.rfind("}"))
+    if e <= s:
+        raise ValueError(f"Malformed JSON bounds: {text[:200]}")
     return json.loads(text[s:e + 1])
 
 def _chat(url, headers, model, system, user, timeout=180):
     r = requests.post(url, headers=headers, timeout=timeout, json={
-        "model": model, "temperature": 0.35, "max_tokens": 1024,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user",   "content": user}],
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": 1024,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
     })
     if not r.ok:
         raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
-    return r.json()["choices"][0]["message"]["content"]
-
-def _call_openai_compatible(base_url, api_key, model, system, user, timeout=180):
-    url = base_url.rstrip("/") + "/chat/completions"
-    r = requests.post(url, headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }, timeout=timeout, json={
-        "model": model, "temperature": 0.35, "max_tokens": 1024,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user",   "content": user}],
-    })
-    if not r.ok:
-        raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
-    return r.json()["choices"][0]["message"]["content"]
+    content = _safe_content(r.json())
+    if not content:
+        raise RuntimeError("Empty response content")
+    return content
 
 def llm(system, user):
     errors = []
 
-    # 1. Groq primary + fallbacks
     groq_models = [CFG["llm"]["groq_model"]] + CFG["llm"].get("groq_fallback_models", [])
     for model in groq_models:
         if not model:
@@ -54,7 +71,6 @@ def llm(system, user):
             print(f"[ai] Groq failed ({model}): {e}", flush=True)
             errors.append(f"groq/{model}: {e}")
 
-    # 2. OpenRouter auto-router
     or_models = list(CFG["llm"].get("openrouter_models", []))
     if CFG["llm"].get("openrouter_auto") and "openrouter/free" not in or_models:
         or_models.append("openrouter/free")
@@ -70,19 +86,6 @@ def llm(system, user):
         except Exception as e:
             print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
-
-    # 3. Generic OpenAI-compatible fallback
-    gf = CFG["llm"].get("generic_fallback", {})
-    if gf.get("enabled") and gf.get("base_url") and gf.get("api_key_env"):
-        api_key = os.environ.get(gf["api_key_env"], "")
-        if api_key:
-            for model in gf.get("models", []):
-                try:
-                    print(f"[ai] Generic fallback: {model}", flush=True)
-                    return _call_openai_compatible(gf["base_url"], api_key, model, system, user)
-                except Exception as e:
-                    print(f"[ai] Generic failed ({model}): {e}", flush=True)
-                    errors.append(f"generic/{model}: {e}")
 
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
@@ -110,8 +113,9 @@ def transcribe(chunks):
                     timeout=600,
                 )
             if r.status_code == 429:
-                print(f"[ai] whisper 429, sleeping 8s before retry {attempt+1}/3...", flush=True)
-                time.sleep(8)
+                wait = 8 * (attempt + 1)
+                print(f"[ai] whisper 429, sleeping {wait}s before retry {attempt+1}/3...", flush=True)
+                time.sleep(wait)
                 continue
             if not r.ok:
                 raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
@@ -134,9 +138,8 @@ def transcribe(chunks):
 SYSTEM = (
     "You are an elite short-form video editor. You ONLY pick moments that make 100% sense "
     "as a standalone clip, with a strong hook in the first 3 seconds, a clear mini-story or payoff, "
-    "and zero dependence on earlier context. If a moment needs background info, reject it. "
-    "Score each candidate 1-10 for standalone quality and virality. Only return clips scored >= 7. "
-    "Return ONLY valid JSON, no markdown, no extra text."
+    "and zero dependence on earlier context. Score each candidate 1-10. Only return clips scored >= 7. "
+    "You MUST respond with a JSON object: {\"clips\": [ ... ]}. No markdown, no extra text."
 )
 
 def _pick_from_window(segments, source_title, min_s, max_s, n):
@@ -148,27 +151,27 @@ def _pick_from_window(segments, source_title, min_s, max_s, n):
 Transcript:
 {transcript}
 
-Pick at most {n} clips. Each clip MUST be self-contained (a viewer who never saw the source video must still understand and enjoy it).
-Duration must be between {min_s} and {max_s} seconds, aligned to transcript segment boundaries.
+Pick at most {n} clips. Each clip MUST be self-contained. Duration between {min_s}-{max_s}s.
 
-Return a JSON array of objects with these exact keys:
-{{
-  "start": <float seconds>,
-  "end": <float seconds>,
-  "score": <int 1-10>,
-  "hook": "<punchy 3-6 word hook, title case, no ALL CAPS>",
-  "title": "<YouTube Shorts title <= 85 chars>",
-  "summary": "<one sentence describing the moment>"
-}}
+Return JSON:
+{{"clips": [
+  {{"start": 0.0, "end": 30.0, "score": 8, "hook": "...", "title": "...", "summary": "..."}}
+]}}
 
 Rules:
 - Drop anything scored below 7.
-- Reject intros, outros, sponsor reads, mid-conversation fragments, and jokes that need setup.
-- Prefer clips with a clear beginning, middle, and punchline/payoff.
-- If nothing qualifies, return [].
+- Reject intros, outros, ads, mid-conversation fragments.
+- If nothing qualifies, return {{"clips": []}}.
 """
     raw = llm(SYSTEM, user)
-    clips = _json_from(raw)
+    parsed = _json_from(raw)
+
+    if isinstance(parsed, dict):
+        clips = parsed.get("clips", [])
+    elif isinstance(parsed, list):
+        clips = parsed
+    else:
+        clips = []
 
     good = []
     for cl in clips:
@@ -189,7 +192,7 @@ Rules:
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
 
-    MAX_SEGS_PER_WINDOW = 180
+    MAX_SEGS_PER_WINDOW = 80
     all_candidates = []
     total_windows = (len(segments) + MAX_SEGS_PER_WINDOW - 1) // MAX_SEGS_PER_WINDOW
 
@@ -198,12 +201,16 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
         if not window:
             continue
         print(f"[ai] window {w_idx + 1}/{total_windows} ({len(window)} segments)", flush=True)
-        try:
-            cands = _pick_from_window(window, source_title, min_s, max_s, n)
-            all_candidates.extend(cands)
-        except Exception as e:
-            print(f"[ai] window {w_idx + 1} failed: {e}", flush=True)
-        time.sleep(5)
+
+        for attempt in range(2):
+            try:
+                cands = _pick_from_window(window, source_title, min_s, max_s, n)
+                all_candidates.extend(cands)
+                break
+            except Exception as e:
+                print(f"[ai] window {w_idx + 1} attempt {attempt+1} failed: {e}", flush=True)
+                time.sleep(12)
+        time.sleep(8)
 
     all_candidates.sort(key=lambda c: int(c.get("score", 0)), reverse=True)
     final = all_candidates[:n]
