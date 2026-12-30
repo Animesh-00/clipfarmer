@@ -36,6 +36,6 @@ upload:
   description_footer: "\n\nFull video: {source_url}"
 
 run:
-  max_videos_per_run: 1
-  max_total_clips: 1
-  first_run_backfill: true
+  max_videos_per_run: 10
+  max_total_clips: 100
+  first_run_backfill: false
