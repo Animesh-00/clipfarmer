@@ -25,9 +25,19 @@ def new_videos(handle, state, backfill=False):
         vid = e.yt_videoid
         if vid in state["seen_videos"]:
             continue
+
+        link = getattr(e, "link", "")
+        title = getattr(e, "title", "")
+
+        # Skip YouTube Shorts links or #shorts titles
+        if "/shorts/" in link or "#shorts" in title.lower():
+            print(f"[monitor] skipping short: {title}", flush=True)
+            mark_video(state, vid)
+            continue
+
         out.append({
             "id": vid,
-            "title": e.title,
+            "title": title,
             "url": f"https://www.youtube.com/watch?v={vid}",
             "channel": handle,
         })
