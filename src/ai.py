@@ -28,21 +28,29 @@ def llm(system, user):
     errors = []
     for model in CFG["llm"]["openrouter_models"]:
         try:
+            print(f"[ai] trying OpenRouter: {model}", flush=True)
             return _chat(OR_URL, {
                 "Authorization": f"Bearer {ORKEY}",
                 "HTTP-Referer": "https://github.com/",
                 "X-Title": "ClipFarmer",
             }, model, system, user)
         except Exception as e:
+            print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
-    try:
-        return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
-                     CFG["llm"]["groq_model"], system, user)
-    except Exception as e:
-        errors.append(f"groq: {e}")
-    raise RuntimeError(" | ".join(errors))
+
+    for model in [CFG["llm"]["groq_model"], "llama-3.1-8b-instant", "gemma2-9b-it"]:
+        try:
+            print(f"[ai] trying Groq: {model}", flush=True)
+            return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
+                         model, system, user)
+        except Exception as e:
+            print(f"[ai] Groq failed ({model}): {e}", flush=True)
+            errors.append(f"groq/{model}: {e}")
+
+    raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
 def transcribe(mp3_path):
+    print("[ai] transcribing audio with Groq Whisper...", flush=True)
     with open(mp3_path, "rb") as f:
         r = requests.post(
             GROQ_AUDIO,
@@ -58,8 +66,10 @@ def transcribe(mp3_path):
     if not r.ok:
         raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
     data = r.json()
-    return [{"start": s["start"], "end": s["end"], "text": s["text"].strip()}
+    segs = [{"start": s["start"], "end": s["end"], "text": s["text"].strip()}
             for s in data.get("segments", [])]
+    print(f"[ai] transcript done: {len(segs)} segments", flush=True)
+    return segs
 
 SYSTEM = (
     "You are a viral short-form video editor. Given a timestamped transcript, "
@@ -69,6 +79,7 @@ SYSTEM = (
 )
 
 def pick_highlights(segments, source_title, min_s, max_s, n):
+    print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
     transcript = "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments)
     user = f"""Video title: {source_title}
 
@@ -85,4 +96,6 @@ Rules:
 - if nothing is good, return []
 """
     raw = llm(SYSTEM, user)
-    return _json_from(raw)
+    clips = _json_from(raw)
+    print(f"[ai] LLM returned {len(clips)} clip candidates", flush=True)
+    return clips
