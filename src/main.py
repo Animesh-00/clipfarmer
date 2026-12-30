@@ -3,7 +3,6 @@ from .config import CFG
 from . import state as st, monitor, media, ai, upload
 
 def _duration(path):
-    """Return video/audio duration in seconds using ffprobe."""
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -20,13 +19,13 @@ def process_video(video, state, budget):
         print(f"[*] processing {video['url']}", flush=True)
         src = media.download_video(video["url"], work)
 
-        # Skip YouTube Shorts / very short clips (< 3 minutes)
         dur = _duration(src)
         if 0 < dur < 180:
             print(f"[!] skipping short video ({dur:.1f}s < 180s)", flush=True)
+            st.mark_video(state, video["id"])
+            st.save(state)
             return budget
 
-        # Extract audio in chunks so Groq Whisper 25 MB limit is never hit
         chunks = media.extract_audio_chunks(src, work)
         if not chunks:
             print("[!] no audio chunks produced, skipping", flush=True)
@@ -92,7 +91,6 @@ def main():
     budget = run["max_total_clips"]
     processed_videos = 0
 
-    # 1. Check live streams (informational)
     if CFG["live"]["enabled"]:
         for ch in CFG["channels"]:
             try:
@@ -102,7 +100,6 @@ def main():
             except Exception as e:
                 print(f"[!] live check failed for {ch['handle']}: {e}", flush=True)
 
-    # 2. Process new long-form videos from channels
     for ch in CFG["channels"]:
         if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
             break
@@ -122,6 +119,8 @@ def main():
                 break
             try:
                 budget = process_video(v, state, budget)
+                st.mark_video(state, v["id"])
+                st.save(state)
             except Exception as e:
                 print(f"[!] skipped {v['url']} — {e}", flush=True)
                 continue
