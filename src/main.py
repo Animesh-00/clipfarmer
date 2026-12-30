@@ -31,12 +31,14 @@ def process_video(video, state, budget):
             print("[!] no audio chunks produced, skipping", flush=True)
             return budget
 
+        print("[ai] 🎙️ Transcribing with Groq Whisper...", flush=True)
         segs = ai.transcribe(chunks)
         if not segs:
             print("[!] empty transcript", flush=True)
             return budget
 
         c = CFG["clip"]
+        print("[ai] 🤖 Picking highlights...", flush=True)
         clips = ai.pick_highlights(
             segs, video["title"], c["min_duration"], c["max_duration"],
             min(c["max_clips_per_video"], budget),
@@ -65,6 +67,7 @@ def process_video(video, state, budget):
             )
 
             try:
+                print(f"[upload] 📤 Uploading clip {i+1}/{len(clips)}...", flush=True)
                 vid = upload.upload(
                     out, title, desc,
                     privacy=CFG["upload"]["privacy"],
