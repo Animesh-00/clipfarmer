@@ -1,5 +1,4 @@
 import json, subprocess, feedparser
-from .state import mark_video
 
 RSS = "https://www.youtube.com/feeds/videos.xml?channel_id={cid}"
 CHANNEL_ID = "https://www.youtube.com/@{handle}"
@@ -29,10 +28,8 @@ def new_videos(handle, state, backfill=False):
         link = getattr(e, "link", "")
         title = getattr(e, "title", "")
 
-        # Skip YouTube Shorts links or #shorts titles
         if "/shorts/" in link or "#shorts" in title.lower():
             print(f"[monitor] skipping short: {title}", flush=True)
-            mark_video(state, vid)
             continue
 
         out.append({
@@ -41,7 +38,6 @@ def new_videos(handle, state, backfill=False):
             "url": f"https://www.youtube.com/watch?v={vid}",
             "channel": handle,
         })
-        mark_video(state, vid)
     return out
 
 def live_video_id(handle):
