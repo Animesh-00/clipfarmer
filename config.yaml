@@ -15,12 +15,16 @@ live:
   enabled: true
 
 llm:
-  # Tries OpenRouter first (free models), then falls back to Groq
+  # OpenRouter as backup (must include :free suffix)
   openrouter_models:
-    - "deepseek/deepseek-chat-v3-0324"
-    - "google/gemini-2.0-flash-001"
-    - "meta-llama/llama-3.3-70b-instruct"
-  groq_model: "llama-3.1-8b-instant"
+    - "nvidia/nemotron-3-ultra-550b-a55b:free"
+    - "google/gemma-4-31b-it:free"
+    - "z-ai/glm-5.3:free"
+    - "openrouter/free"
+
+  # Groq as primary (active models as of Dec 2026)
+  groq_model: "openai/gpt-oss-120b"
+  groq_fallback_model: "openai/gpt-oss-20b"
   groq_whisper_model: "whisper-large-v3-turbo"
 
 upload:
