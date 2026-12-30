@@ -1,18 +1,27 @@
 channels:
   - handle: "MrBeast"
     name: "MrBeast"
+  # Add more channels below:
+  # - handle: "Veritasium"
+  #   name: "Veritasium"
 
-download_height: 720
+download_height: 1080
 
 clip:
-  min_duration: 20
+  min_duration: 18
   max_duration: 58
   max_clips_per_video: 2
   width: 1080
   height: 1920
-  blur: 35
+  blur: 40
   burn_subtitles: true
-  bg_music_volume: 0.18
+  subtitle_margin_v: 90
+  subtitle_font_size: 18
+  aura_zoom: true
+  aura_flash: true
+  color_grade: true
+  bg_music_volume: 0.25
+  auto_phonk_bed: true
 
 live:
   enabled: true
