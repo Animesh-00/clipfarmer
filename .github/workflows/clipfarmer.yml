@@ -31,21 +31,38 @@ jobs:
       - name: Install Python deps
         run: |
           pip install -U "yt-dlp[default]"
-          pip install feedparser requests PyYAML
-      - name: Install ytagent fallback
-        run: pip install ytagent-cli
+          pip install feedparser requests PyYAML bgutil-ytdlp-pot-provider
+
       - name: Setup Deno (JS runtime for yt-dlp)
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
+      - name: Setup Node (for bgutil POT provider)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Start bgutil POT provider server
+        run: |
+          # Download prebuilt bgutil server or run via npx in background
+          npx --yes bgutil-ytdlp-pot-provider server > /tmp/pot.log 2>&1 &
+          sleep 4
+          cat /tmp/pot.log || true
+
       - name: Decode cookies
         run: |
           if [ -n "${{ secrets.YT_COOKIES }}" ]; then
-            echo "${{ secrets.YT_COOKIES }}" | base64 --decode > cookies.txt
+            CLEAN_COOKIES=$(echo "${{ secrets.YT_COOKIES }}" | tr -d '[:space:]')
+            echo "$CLEAN_COOKIES" | base64 --decode -i > cookies.txt
+            sed -i 's/\r$//' cookies.txt
+            echo "Cookies size: $(wc -c < cookies.txt) bytes"
+            head -n 2 cookies.txt
           else
             : > cookies.txt
+            echo "No YT_COOKIES secret set"
           fi
+
       - name: Run ClipFarmer
         env:
           PYTHONUNBUFFERED: "1"
