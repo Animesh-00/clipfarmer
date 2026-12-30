@@ -7,7 +7,8 @@ def download_video(url, out_dir):
 
     cmd = [
         "yt-dlp",
-        "-f", "bv*+ba/b",
+        # Prefer 1080p H.264 (avc1) + m4a so it's fast & high quality
+        "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]",
         "--merge-output-format", "mp4",
         "--no-warnings",
         "--quiet",
@@ -58,7 +59,7 @@ def _fmt(t):
     m, s = divmod(rem, 60)
     return f"{int(h):02d}:{int(m):02d}:{s:06.3f}".replace(".", ",")
 
-def _chunk(text, max_chars=42):
+def _chunk(text, max_chars=24):
     words = text.split()
     out, cur = [], ""
     for w in words:
@@ -77,7 +78,7 @@ def write_srt(segments, clip_start, clip_end, path):
         s, e = max(seg["start"], clip_start), min(seg["end"], clip_end)
         if e - s < 0.05:
             continue
-        chunks = _chunk(seg["text"])
+        chunks = _chunk(seg["text"], max_chars=24)
         step = (e - s) / len(chunks)
         for i, ch in enumerate(chunks):
             cs, ce = s + i * step, s + (i + 1) * step
@@ -92,32 +93,40 @@ def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
     dur = end - start
-    print(f"[media] 🎬 Rendering vertical clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    print(f"[media] 🎬 Rendering HQ vertical clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
+    # High-quality vertical layout:
+    # - Blurred background (heavy blur so it doesn't distract)
+    # - Sharp foreground scaled up to fit width cleanly
+    # - Subtle sharpening on foreground
+    # - Bold, readable, centered/upper-mid captions
     fc = (
         f"[0:v]split[bg][fg];"
         f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur={c['blur']}:5[bg];"
-        f"[fg]scale={W}:-2[fg];"
+        f"crop={W}:{H},boxblur=30:10,eq=brightness=-0.08:saturation=0.85[bg];"
+        f"[fg]scale={W}:-2:flags=lanczos,unsharp=5:5:0.8:3:3:0.4[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
     )
     if srt_path and c.get("burn_subtitles", True):
         safe = srt_path.replace(":", r"\:")
         fc += (
             f",subtitles={safe}:force_style="
-            "'FontName=DejaVu Sans,FontSize=14,PrimaryColour=&H00FFFFFF,"
-            "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,"
-            "Alignment=2,MarginV=100'"
+            "'FontName=DejaVu Sans,FontSize=18,Bold=1,"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+            "BackColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,"
+            "Alignment=2,MarginV=140'"
         )
     fc += "[outv]"
+
     subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
          "-t", f"{dur:.3f}",
          "-filter_complex", fc,
          "-map", "[outv]", "-map", "0:a?",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-         "-c:a", "aac", "-b:a", "128k", "-r", "30",
+         "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+         "-profile:v", "high", "-level", "4.2",
+         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart",
          out_path],
         check=True, capture_output=True,
