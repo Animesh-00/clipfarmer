@@ -5,8 +5,6 @@ channels:
     name: "ishowspeed"
   - handle: "hydraSzn"
     name: "hydraSzn"
-
-
 clip:
   min_duration: 20
   max_duration: 58
@@ -20,14 +18,11 @@ live:
   enabled: true
 
 llm:
-  # OpenRouter as backup (must include :free suffix)
   openrouter_models:
     - "nvidia/nemotron-3-ultra-550b-a55b:free"
     - "google/gemma-4-31b-it:free"
     - "z-ai/glm-5.3:free"
     - "openrouter/free"
-
-  # Groq as primary (active models as of Dec 2026)
   groq_model: "openai/gpt-oss-120b"
   groq_fallback_model: "openai/gpt-oss-20b"
   groq_whisper_model: "whisper-large-v3-turbo"
@@ -39,6 +34,6 @@ upload:
   description_footer: "\n\nFull video: {source_url}"
 
 run:
-  max_videos_per_run: 1
+  max_videos_per_run: 2
   max_total_clips: 1
-  first_run_backfill: true
+  first_run_backfill: false
