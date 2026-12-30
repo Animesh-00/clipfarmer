@@ -1,18 +1,75 @@
-import os, subprocess
+import os, glob, subprocess
 from .config import CFG
+
+def _run_streaming(cmd, timeout=1800):
+    """Run a command and stream its output live to GitHub Actions logs."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = []
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                print(line, flush=True)
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd[:3])}")
+    return proc.returncode, "\n".join(tail)
 
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tpl = os.path.join(out_dir, "source.%(ext)s")
-    r = subprocess.run(
-        ["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]",
-         "--cookies", "cookies.txt",
-         "--merge-output-format", "mp4", "--no-warnings", "-o", tpl, url],
-        capture_output=True, text=True, timeout=3500,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f"yt-dlp failed: {r.stderr[-500:]}")
-    return os.path.join(out_dir, "source.mp4")
+
+    base = [
+        "yt-dlp",
+        "-f", "bv*[height<=1080]+ba/b[height<=1080]",
+        "--merge-output-format", "mp4",
+        "--no-warnings",
+        "--newline",
+        "--force-ipv4",
+        "--retries", "5",
+        "--fragment-retries", "5",
+        "--socket-timeout", "30",
+        "--no-playlist",
+        "-o", tpl,
+    ]
+
+    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+        base += ["--cookies", "cookies.txt"]
+
+    # Attempt 1: default client (or with cookies if present)
+    print(f"[yt-dlp] downloading {url}", flush=True)
+    code, tail = _run_streaming(base + [url], timeout=1800)
+
+    if code != 0:
+        print(f"[yt-dlp] first attempt failed, retrying with embedded/VR clients...", flush=True)
+        retry = base + [
+            "--extractor-args",
+            "youtube:player_client=android_vr,web_embedded,tv"
+        ] + [url]
+        code, tail = _run_streaming(retry, timeout=1800)
+
+    if code != 0:
+        raise RuntimeError(f"yt-dlp failed: {tail[-500:]}")
+
+    # Locate resulting file (handles .mp4 or other merged extension)
+    mp4 = os.path.join(out_dir, "source.mp4")
+    if not os.path.exists(mp4):
+        candidates = glob.glob(os.path.join(out_dir, "source.*"))
+        if not candidates:
+            raise RuntimeError("yt-dlp finished but no source file was created")
+        mp4 = candidates[0]
+
+    return mp4
 
 def extract_audio(video_path, out_mp3):
     subprocess.run(
@@ -32,7 +89,8 @@ def _chunk(text, max_chars=42):
     out, cur = [], ""
     for w in words:
         if len(cur) + len(w) + 1 > max_chars and cur:
-            out.append(cur.strip()); cur = w
+            out.append(cur.strip())
+            cur = w
         else:
             cur += " " + w
     if cur.strip():
@@ -49,7 +107,9 @@ def write_srt(segments, clip_start, clip_end, path):
         step = (e - s) / len(chunks)
         for i, ch in enumerate(chunks):
             cs, ce = s + i * step, s + (i + 1) * step
-            lines.append(f"{idx}\n{_fmt(cs - clip_start)} --> {_fmt(ce - clip_start)}\n{ch}\n")
+            lines.append(
+                f"{idx}\n{_fmt(cs - clip_start)} --> {_fmt(ce - clip_start)}\n{ch}\n"
+            )
             idx += 1
     with open(path, "w") as f:
         f.write("\n".join(lines))
