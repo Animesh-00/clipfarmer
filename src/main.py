@@ -5,15 +5,15 @@ from . import state as st, monitor, media, ai, upload
 def process_video(video, state, budget):
     work = tempfile.mkdtemp(prefix=f"cf_{video['id']}_")
     try:
-        print(f"[*] processing {video['url']}")
+        print(f"[*] processing {video['url']}", flush=True)
         src = media.download_video(video["url"], work)
         mp3 = media.extract_audio(src, os.path.join(work, "audio.mp3"))
         if os.path.getsize(mp3) > 24 * 1024 * 1024:
-            print("[!] audio too large, skipping")
+            print("[!] audio too large, skipping", flush=True)
             return budget
         segs = ai.transcribe(mp3)
         if not segs:
-            print("[!] empty transcript")
+            print("[!] empty transcript", flush=True)
             return budget
 
         c = CFG["clip"]
@@ -43,13 +43,13 @@ def process_video(video, state, budget):
                 )
                 st.mark_clip(state, key)
                 st.save(state)
-                print(f"[+] uploaded {vid} — {title}")
+                print(f"[+] uploaded {vid} — {title}", flush=True)
                 budget -= 1
                 time.sleep(30)
             except Exception as e:
-                print(f"[!] upload failed: {e}")
+                print(f"[!] upload failed: {e}", flush=True)
                 if "quotaExceeded" in str(e):
-                    print("[!] quota hit, ending run")
+                    print("[!] quota hit, ending run", flush=True)
                     budget = 0
         return budget
     finally:
@@ -63,25 +63,39 @@ def main():
 
     if CFG["live"]["enabled"]:
         for ch in CFG["channels"]:
-            live_id = monitor.live_video_id(ch["handle"])
-            if live_id:
-                print(f"[live] {ch['name']} is live: https://youtu.be/{live_id}")
+            try:
+                live_id = monitor.live_video_id(ch["handle"])
+                if live_id:
+                    print(f"[live] {ch['name']} is live: https://youtu.be/{live_id}", flush=True)
+            except Exception as e:
+                print(f"[!] live check failed for {ch['handle']}: {e}", flush=True)
 
     for ch in CFG["channels"]:
         if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
             break
-        vids = monitor.new_videos(ch["handle"], state,
-                                  backfill=run["first_run_backfill"])
-        st.save(state)
+        try:
+            vids = monitor.new_videos(
+                ch["handle"], state,
+                backfill=run["first_run_backfill"]
+            )
+            st.save(state)
+        except Exception as e:
+            print(f"[!] monitor failed for {ch['handle']}: {e}", flush=True)
+            continue
+
         for v in vids:
             if budget <= 0 or processed_videos >= run["max_videos_per_run"]:
                 break
-            budget = process_video(v, state, budget)
+            try:
+                budget = process_video(v, state, budget)
+            except Exception as e:
+                print(f"[!] skipped {v['url']} — {e}", flush=True)
+                continue
             processed_videos += 1
 
     state["initialized"] = True
     st.save(state)
-    print(f"[done] budget left: {budget}")
+    print(f"[done] budget left: {budget}", flush=True)
 
 if __name__ == "__main__":
     main()
