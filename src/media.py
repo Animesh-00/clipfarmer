@@ -6,6 +6,7 @@ def download_video(url, out_dir):
     tpl = os.path.join(out_dir, "source.%(ext)s")
     r = subprocess.run(
         ["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]",
+         "--cookies", "cookies.txt",
          "--merge-output-format", "mp4", "--no-warnings", "-o", tpl, url],
         capture_output=True, text=True, timeout=3500,
     )
