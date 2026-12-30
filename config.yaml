@@ -1,10 +1,7 @@
 channels:
   - handle: "MrBeast"
     name: "MrBeast"
-  - handle: "hydraszn"
-    name: "hydraszn"
-  - handle: "ishowspeed"
-    name: "ishoespeed"
+
 download_height: 720
 
 clip:
@@ -21,27 +18,20 @@ live:
   enabled: true
 
 llm:
-  # --- Groq primary ---
   groq_model: "openai/gpt-oss-20b"
   groq_fallback_models:
     - "openai/gpt-oss-120b"
-    - "llama-3.1-8b-instant"
-    - "gemma2-9b-it"
   groq_whisper_model: "whisper-large-v3"
 
-  # --- OpenRouter auto-selector backup ---
   openrouter_models:
     - "openrouter/free"
   openrouter_auto: true
 
-  # --- Generic OpenAI-compatible fallback (optional) ---
-  # Flip enabled: true, set base_url and api_key_env, add the secret in GitHub.
   generic_fallback:
     enabled: false
-    base_url: ""          # e.g. "https://api.together.xyz/v1"
-    api_key_env: ""       # e.g. "TOGETHER_API_KEY"
-    models:
-      - "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+    base_url: ""
+    api_key_env: ""
+    models: []
 
 upload:
   privacy: "public"
