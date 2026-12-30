@@ -29,9 +29,22 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install Python deps
-        run: pip install -r requirements.txt
-      - name: Write cookies file
-        run: echo "${{ secrets.YT_COOKIES }}" > cookies.txt
+        run: |
+          pip install -U "yt-dlp[default]"
+          pip install feedparser requests PyYAML
+
+      - name: Setup Deno (JS runtime for yt-dlp)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Decode cookies
+        run: |
+          if [ -n "${{ secrets.YT_COOKIES }}" ]; then
+            echo "${{ secrets.YT_COOKIES }}" | base64 --decode > cookies.txt
+          else
+            : > cookies.txt
+          fi
 
       - name: Run ClipFarmer
         env:
