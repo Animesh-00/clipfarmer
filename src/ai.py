@@ -1,4 +1,4 @@
-import json, os, re, requests
+import json, os, re, time, requests
 from .config import CFG, GROQ, ORKEY
 
 OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
@@ -16,7 +16,7 @@ def _json_from(text):
 
 def _chat(url, headers, model, system, user, timeout=180):
     r = requests.post(url, headers=headers, timeout=timeout, json={
-        "model": model, "temperature": 0.35, "max_tokens": 2048,
+        "model": model, "temperature": 0.35, "max_tokens": 1024,
         "messages": [{"role": "system", "content": system},
                      {"role": "user",   "content": user}],
     })
@@ -60,20 +60,29 @@ def transcribe(chunks):
         offset = ch.get("start", 0.0)
         size_mb = os.path.getsize(path) / (1024 * 1024)
         print(f"[ai] chunk {idx}/{len(chunks)} ({size_mb:.2f} MB, offset {offset:.0f}s)...", flush=True)
-        with open(path, "rb") as f:
-            r = requests.post(
-                GROQ_AUDIO,
-                headers={"Authorization": f"Bearer {GROQ}"},
-                files={"file": ("audio.mp3", f, "audio/mpeg")},
-                data={
-                    "model": CFG["llm"]["groq_whisper_model"],
-                    "response_format": "verbose_json",
-                    "timestamp_granularities[]": "segment",
-                },
-                timeout=600,
-            )
-        if not r.ok:
-            raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
+
+        # Retry with backoff if rate-limited (429 RPM)
+        for attempt in range(3):
+            with open(path, "rb") as f:
+                r = requests.post(
+                    GROQ_AUDIO,
+                    headers={"Authorization": f"Bearer {GROQ}"},
+                    files={"file": ("audio.mp3", f, "audio/mpeg")},
+                    data={
+                        "model": CFG["llm"]["groq_whisper_model"],
+                        "response_format": "verbose_json",
+                        "timestamp_granularities[]": "segment",
+                    },
+                    timeout=600,
+                )
+            if r.status_code == 429:
+                print(f"[ai] whisper 429, sleeping 8s before retry {attempt+1}/3...", flush=True)
+                time.sleep(8)
+                continue
+            if not r.ok:
+                raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
+            break
+
         data = r.json()
         for s in data.get("segments", []):
             all_segs.append({
@@ -82,6 +91,8 @@ def transcribe(chunks):
                 "text": s["text"].strip(),
             })
         print(f"[ai] chunk {idx}/{len(chunks)} done ({len(data.get('segments', []))} segments)", flush=True)
+        # Pace requests to stay under 10 RPM
+        time.sleep(2)
 
     all_segs.sort(key=lambda x: x["start"])
     print(f"[ai] transcript complete: {len(all_segs)} segments", flush=True)
@@ -95,15 +106,7 @@ SYSTEM = (
     "Return ONLY valid JSON, no markdown, no extra text."
 )
 
-def pick_highlights(segments, source_title, min_s, max_s, n):
-    print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
-
-    # Keep transcript within token budget
-    max_segs = 500
-    if len(segments) > max_segs:
-        print(f"[ai] transcript has {len(segments)} segments, trimming to {max_segs}", flush=True)
-        segments = segments[:max_segs]
-
+def _pick_from_window(segments, source_title, min_s, max_s, n):
     transcript = "\n".join(
         f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments
     )
@@ -134,7 +137,6 @@ Rules:
     raw = llm(SYSTEM, user)
     clips = _json_from(raw)
 
-    # Filter low scores and invalid ranges
     good = []
     for cl in clips:
         try:
@@ -149,6 +151,30 @@ Rules:
             good.append(cl)
         except Exception:
             continue
+    return good
 
-    print(f"[ai] LLM returned {len(clips)} candidates, {len(good)} passed quality filter", flush=True)
-    return good[:n]
+def pick_highlights(segments, source_title, min_s, max_s, n):
+    print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
+
+    # Split transcript into ~4,000-token windows to stay under 8,000 TPM limit
+    MAX_SEGS_PER_WINDOW = 180
+    all_candidates = []
+    total_windows = (len(segments) + MAX_SEGS_PER_WINDOW - 1) // MAX_SEGS_PER_WINDOW
+
+    for w_idx in range(total_windows):
+        window = segments[w_idx * MAX_SEGS_PER_WINDOW:(w_idx + 1) * MAX_SEGS_PER_WINDOW]
+        if not window:
+            continue
+        print(f"[ai] window {w_idx + 1}/{total_windows} ({len(window)} segments)", flush=True)
+        try:
+            cands = _pick_from_window(window, source_title, min_s, max_s, n)
+            all_candidates.extend(cands)
+        except Exception as e:
+            print(f"[ai] window {w_idx + 1} failed: {e}", flush=True)
+        time.sleep(5)  # stay under Groq 8k TPM
+
+    # Sort by score and keep top n
+    all_candidates.sort(key=lambda c: int(c.get("score", 0)), reverse=True)
+    final = all_candidates[:n]
+    print(f"[ai] total candidates: {len(all_candidates)}, final selected: {len(final)}", flush=True)
+    return final
