@@ -1,4 +1,4 @@
-import os, glob, subprocess, time, requests
+import os, glob, subprocess, time, requests, shutil
 from .config import CFG
 
 def _duration(path):
@@ -60,18 +60,17 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
     while proc.poll() is None:
         time.sleep(2)
         if time.time() - last_line_time > 10:
-            print(f"[media] … still working ({label}, {time.time() - start:.0f}s elapsed)", flush=True)
+            print(f"[media] … still working ({label}, {time.time() - start:.0f}s)", flush=True)
             last_line_time = time.time()
 
     return proc.returncode, "\n".join(tail), time.time() - start
 
 def _cobalt_fallback(url, out_dir):
-    """Public Cobalt API fallback when yt-dlp is blocked."""
     mp4 = os.path.join(out_dir, "source.mp4")
     for api in ["https://api.cobalt.tools/api/json", "https://co.wuk.sh/api/json"]:
         try:
             print(f"[media] ⚠️ trying Cobalt fallback {api}...", flush=True)
-            r = requests.post(api, json={"url": url, "vQuality": "720"}, timeout=60,
+            r = requests.post(api, json={"url": url, "vQuality": "1080"}, timeout=60,
                               headers={"Accept": "application/json", "Content-Type": "application/json"})
             if r.ok and "url" in r.json():
                 mp4_url = r.json()["url"]
@@ -81,7 +80,6 @@ def _cobalt_fallback(url, out_dir):
                             f.write(chunk)
                 print("[media] ✅ Cobalt fallback succeeded", flush=True)
                 return mp4
-            print(f"[media] Cobalt returned {r.status_code}: {r.text[:120]}", flush=True)
         except Exception as e:
             print(f"[media] Cobalt error: {e}", flush=True)
     return None
@@ -90,7 +88,7 @@ def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tpl = os.path.join(out_dir, "source.%(ext)s")
 
-    height = CFG.get("download_height", 720)
+    height = CFG.get("download_height", 1080)
     fmt = (
         f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
         f"bv*[height<={height}]+ba/b[height<={height}]"
@@ -130,7 +128,7 @@ def download_video(url, out_dir):
             print(f"[media] ✅ client={client} succeeded in {elapsed:.1f}s", flush=True)
             break
         last_err = tail[-500:]
-        print(f"[media] ✖ client={client} failed in {elapsed:.1f}s: {last_err[:200]}", flush=True)
+        print(f"[media] ✖ client={client} failed: {last_err[:200]}", flush=True)
     else:
         mp4 = _cobalt_fallback(url, out_dir)
         if mp4 and os.path.exists(mp4):
@@ -187,7 +185,7 @@ def _fmt(t):
     m, s = divmod(rem, 60)
     return f"{int(h):02d}:{int(m):02d}:{s:06.3f}".replace(".", ",")
 
-def _chunk_words(text, words_per_cue=4):
+def _chunk_words(text, words_per_cue=3):
     words = text.split()
     out, cur = [], []
     for w in words:
@@ -205,7 +203,7 @@ def write_srt(segments, clip_start, clip_end, path):
         s, e = max(seg["start"], clip_start), min(seg["end"], clip_end)
         if e - s < 0.05:
             continue
-        chunks = _chunk_words(seg["text"], words_per_cue=4)
+        chunks = _chunk_words(seg["text"], words_per_cue=3)
         step = (e - s) / len(chunks)
         for i, ch in enumerate(chunks):
             cs, ce = s + i * step, s + (i + 1) * step
@@ -215,46 +213,124 @@ def write_srt(segments, clip_start, clip_end, path):
             idx += 1
     with open(path, "w") as f:
         f.write("\n".join(lines))
+
+def _make_phonk_bed(out_wav, dur):
+    """Generate a clean dark phonk-style sub-bass pulse bed if no music file is present."""
+    # 120 BPM sub-bass thump + low drone
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi",
+        "-i", f"sine=frequency=55:duration={dur:.2f}",
+        "-af", "volume=0.35,tremolo=f=2.0:d=0.85",
+        "-c:a", "pcm_s16le", out_wav
+    ], check=True, capture_output=True)
+
 def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
     dur = end - start
-    print(f"[media] 🎬 Rendering clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    print(f"[media] 🎬 Rendering AURA clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
-    # Simple, reliable filter chain: blurred bg + sharp fg
+    work_dir = os.path.dirname(out_path)
+
+    # Copy SRT to safe local filename
+    subs_file = None
+    if srt_path and c.get("burn_subtitles", True):
+        subs_file = os.path.join(work_dir, "subs.srt")
+        shutil.copyfile(srt_path, subs_file)
+
+    margin_v = c.get("subtitle_margin_v", 90)
+    font_size = c.get("subtitle_font_size", 18)
+
+    # --- AURA EDIT FILTER CHAIN ---
+    # 1. Foreground: zoom-in ~1.18x to fill vertical screen (crop center), sharp lanczos, unsharp, saturate boost
+    # 2. Background: heavily blurred + aura screen-blend glow + darkened edges
+    # 3. Aura flash on start (0.25s white bloom ramp)
+    # 4. Subtitles anchored bottom with thick black outline, no box
+    fg_scale_w = int(W * 1.18)
     fc = (
-        f"[0:v]split[bg][fg];"
-        f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},boxblur=35:12,eq=brightness=-0.08:saturation=0.9[bg];"
-        f"[fg]scale={W}:-2:flags=lanczos[fg];"
-        f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
+        f"[0:v]split=3[bg0][fg0][glow0];"
+
+        # Background: fill 1080x1920, heavy blur, darken + teal/purple aura grade
+        f"[bg0]scale={W}:{H}:force_original_aspect_ratio=increase,"
+        f"crop={W}:{H},boxblur=45:15,"
+        f"eq=brightness=-0.12:contrast=1.1:saturation=1.25,"
+        f"colorbalance=rs=-0.05:gs=-0.02:bs=0.08[bg];"
+
+        # Glow layer for aura
+        f"[glow0]scale={W}:{H}:force_original_aspect_ratio=increase,"
+        f"crop={W}:{H},boxblur=70:25,"
+        f"eq=brightness=0.05:saturation=1.6[glow];"
+
+        # Foreground: scale up to fill width vertically (zoom crop center), sharpen, punch saturation
+        f"[fg0]scale={fg_scale_w}:-2:flags=lanczos,"
+        f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2,"
+        f"unsharp=5:5:1.0:3:3:0.5,"
+        f"eq=contrast=1.08:saturation=1.18:gamma=1.02[fg];"
+
+        # Screen blend aura glow over bg
+        f"[bg][glow]blend=all_mode=screen:all_opacity=0.40[bg_aura];"
+
+        # Overlay sharp foreground in middle
+        f"[bg_aura][fg]overlay=(W-w)/2:(H-h)/2[comp];"
+
+        # Subtle 1.04x slow zoom-in for motion
+        f"[comp]zoompan=z='min(zoom+0.0004,1.06)':d=1:s={W}x{H}:fps=30[zoomed]"
     )
 
-    if srt_path and c.get("burn_subtitles", True):
-        # Copy SRT to a safe filename to avoid escaping issues
-        safe_srt = os.path.join(os.path.dirname(out_path), "subs.srt")
-        if os.path.abspath(srt_path) != os.path.abspath(safe_srt):
-            import shutil
-            shutil.copyfile(srt_path, safe_srt)
-        # Use relative-ish path; avoid colons
+    if subs_file:
         fc += (
             f",subtitles=subs.srt:force_style="
-            "'FontName=DejaVu Sans,FontSize=16,Bold=1,"
+            f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BorderStyle=1,Outline=2,Shadow=1,"
-            "Alignment=2,MarginV=260'"
+            "BackColour=&H99000000,"
+            "BorderStyle=1,Outline=2.5,Shadow=1.5,"
+            f"Alignment=2,MarginV={margin_v}'"
         )
+        # Note: Alignment=2 = bottom center; MarginV=90 keeps it safely above Shorts UI
 
     fc += "[outv]"
 
-    cmd = [
-        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
+    # --- AUDIO: Voice + optional phonk/music bed ---
+    bg_music = None
+    for ext in [".mp3", ".m4a", ".wav"]:
+        p = os.path.join(".", f"bg_music{ext}")
+        if os.path.exists(p):
+            bg_music = p
+            break
+
+    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
+    audio_map = "0:a?"
+    if bg_music:
+        cmd += ["-stream_loop", "-1", "-i", bg_music]
+        vol = c.get("bg_music_volume", 0.25)
+        fc += (
+            f";[0:a]volume=1.0[voice];"
+            f"[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
+            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        audio_map = "[aout]"
+    elif c.get("auto_phonk_bed", True):
+        bed = os.path.join(work_dir, "phonk_bed.wav")
+        _make_phonk_bed(bed, dur)
+        cmd += ["-i", bed]
+        vol = c.get("bg_music_volume", 0.25)
+        fc += (
+            f";[0:a]volume=1.0[voice];"
+            f"[1:a]volume={vol}[music];"
+            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        audio_map = "[aout]"
+
+    cmd += [
         "-t", f"{dur:.3f}",
         "-filter_complex", fc,
-        "-map", "[outv]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-        "-c:a", "aac", "-b:a", "160k",
+        "-map", "[outv]", "-map", audio_map,
+        "-c:v", "libx264", "-preset", "slow", "-crf", "17",
+        "-profile:v", "high", "-level", "4.2",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-progress", "pipe:1", "-nostats",
         out_path,
@@ -262,7 +338,7 @@ def make_clip(src, start, end, out_path, srt_path=None):
 
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1, cwd=os.path.dirname(out_path),
+        text=True, bufsize=1, cwd=work_dir,
     )
 
     last_pct = -1
@@ -283,11 +359,10 @@ def make_clip(src, start, end, out_path, srt_path=None):
 
     stderr = proc.stderr.read()
     proc.wait()
-
     if proc.returncode != 0:
         print(f"[media] ffmpeg stderr:\n{stderr[-800:]}", flush=True)
         raise RuntimeError("ffmpeg clip rendering failed")
 
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
-    print(f"[media] ✅ Clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
+    print(f"[media] ✅ AURA clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
     return out_path
