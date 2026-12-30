@@ -1,9 +1,6 @@
 channels:
-  - handle: "MrBeast"
-    name: "MrBeast"
-  # Add more channels below:
-  # - handle: "Veritasium"
-  #   name: "Veritasium"
+  - handle: "HydraSZN"
+    name: "HydraSZN"
 
 download_height: 1080
 
@@ -15,12 +12,15 @@ clip:
   height: 1920
   blur: 40
   burn_subtitles: true
-  subtitle_margin_v: 90
+  subtitle_margin_v: 120
   subtitle_font_size: 18
+  watermark_text: "youtube.com/@theusernameistakenbutiamnot"
+  watermark_margin_v: 46
+  watermark_font_size: 11
   aura_zoom: true
   aura_flash: true
   color_grade: true
-  bg_music_volume: 0.25
+  bg_music_volume: 0.22
   auto_phonk_bed: true
 
 live:
@@ -46,7 +46,7 @@ upload:
   privacy: "public"
   category_id: "24"
   title_suffix: " #shorts"
-  description_footer: "\n\nFull video: {source_url}"
+  description_footer: "\n\nFull video: {source_url}\nChannel: https://www.youtube.com/@theusernameistakenbutiamnot"
 
 run:
   max_videos_per_run: 1
