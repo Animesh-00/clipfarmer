@@ -24,23 +24,44 @@ def _chat(url, headers, model, system, user, timeout=180):
         raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
     return r.json()["choices"][0]["message"]["content"]
 
+def _call_openai_compatible(base_url, api_key, model, system, user, timeout=180):
+    url = base_url.rstrip("/") + "/chat/completions"
+    r = requests.post(url, headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }, timeout=timeout, json={
+        "model": model, "temperature": 0.35, "max_tokens": 1024,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user",   "content": user}],
+    })
+    if not r.ok:
+        raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
+    return r.json()["choices"][0]["message"]["content"]
+
 def llm(system, user):
     errors = []
+
+    # 1. Groq primary + fallbacks
     groq_models = [CFG["llm"]["groq_model"]] + CFG["llm"].get("groq_fallback_models", [])
     for model in groq_models:
         if not model:
             continue
         try:
-            print(f"[ai] Groq primary: {model}", flush=True)
+            print(f"[ai] Groq: {model}", flush=True)
             return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
                          model, system, user)
         except Exception as e:
             print(f"[ai] Groq failed ({model}): {e}", flush=True)
             errors.append(f"groq/{model}: {e}")
 
-    for model in CFG["llm"]["openrouter_models"]:
+    # 2. OpenRouter auto-router
+    or_models = list(CFG["llm"].get("openrouter_models", []))
+    if CFG["llm"].get("openrouter_auto") and "openrouter/free" not in or_models:
+        or_models.append("openrouter/free")
+
+    for model in or_models:
         try:
-            print(f"[ai] OpenRouter backup: {model}", flush=True)
+            print(f"[ai] OpenRouter: {model}", flush=True)
             return _chat(OR_URL, {
                 "Authorization": f"Bearer {ORKEY}",
                 "HTTP-Referer": "https://github.com/",
@@ -49,6 +70,19 @@ def llm(system, user):
         except Exception as e:
             print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
+
+    # 3. Generic OpenAI-compatible fallback
+    gf = CFG["llm"].get("generic_fallback", {})
+    if gf.get("enabled") and gf.get("base_url") and gf.get("api_key_env"):
+        api_key = os.environ.get(gf["api_key_env"], "")
+        if api_key:
+            for model in gf.get("models", []):
+                try:
+                    print(f"[ai] Generic fallback: {model}", flush=True)
+                    return _call_openai_compatible(gf["base_url"], api_key, model, system, user)
+                except Exception as e:
+                    print(f"[ai] Generic failed ({model}): {e}", flush=True)
+                    errors.append(f"generic/{model}: {e}")
 
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
@@ -61,7 +95,7 @@ def transcribe(chunks):
         size_mb = os.path.getsize(path) / (1024 * 1024)
         print(f"[ai] chunk {idx}/{len(chunks)} ({size_mb:.2f} MB, offset {offset:.0f}s)...", flush=True)
 
-        # Retry with backoff if rate-limited (429 RPM)
+        r = None
         for attempt in range(3):
             with open(path, "rb") as f:
                 r = requests.post(
@@ -91,7 +125,6 @@ def transcribe(chunks):
                 "text": s["text"].strip(),
             })
         print(f"[ai] chunk {idx}/{len(chunks)} done ({len(data.get('segments', []))} segments)", flush=True)
-        # Pace requests to stay under 10 RPM
         time.sleep(2)
 
     all_segs.sort(key=lambda x: x["start"])
@@ -156,7 +189,6 @@ Rules:
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
 
-    # Split transcript into ~4,000-token windows to stay under 8,000 TPM limit
     MAX_SEGS_PER_WINDOW = 180
     all_candidates = []
     total_windows = (len(segments) + MAX_SEGS_PER_WINDOW - 1) // MAX_SEGS_PER_WINDOW
@@ -171,9 +203,8 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
             all_candidates.extend(cands)
         except Exception as e:
             print(f"[ai] window {w_idx + 1} failed: {e}", flush=True)
-        time.sleep(5)  # stay under Groq 8k TPM
+        time.sleep(5)
 
-    # Sort by score and keep top n
     all_candidates.sort(key=lambda c: int(c.get("score", 0)), reverse=True)
     final = all_candidates[:n]
     print(f"[ai] total candidates: {len(all_candidates)}, final selected: {len(final)}", flush=True)
