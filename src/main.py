@@ -1,16 +1,34 @@
-import os, shutil, tempfile, time
+import os, shutil, subprocess, tempfile, time
 from .config import CFG
 from . import state as st, monitor, media, ai, upload
+
+def _duration(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(r.stdout.strip() or 0)
+    except Exception:
+        return 0.0
 
 def process_video(video, state, budget):
     work = tempfile.mkdtemp(prefix=f"cf_{video['id']}_")
     try:
         print(f"[*] processing {video['url']}", flush=True)
         src = media.download_video(video["url"], work)
+
+        dur = _duration(src)
+        if 0 < dur < 180:
+            print(f"[!] skipping short video ({dur:.1f}s < 180s)", flush=True)
+            return budget
+
         mp3 = media.extract_audio(src, os.path.join(work, "audio.mp3"))
         if os.path.getsize(mp3) > 24 * 1024 * 1024:
             print("[!] audio too large, skipping", flush=True)
             return budget
+
         segs = ai.transcribe(mp3)
         if not segs:
             print("[!] empty transcript", flush=True)
@@ -21,6 +39,7 @@ def process_video(video, state, budget):
             segs, video["title"], c["min_duration"], c["max_duration"],
             min(c["max_clips_per_video"], budget),
         ) or []
+
         for i, cl in enumerate(clips):
             if budget <= 0:
                 break
