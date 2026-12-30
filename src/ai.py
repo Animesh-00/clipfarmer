@@ -26,25 +26,21 @@ def _chat(url, headers, model, system, user, timeout=180):
 
 def llm(system, user):
     errors = []
-
-    # --- 1. Groq primary ---
-    groq_models = [CFG["llm"]["groq_model"]]
-    if CFG["llm"].get("groq_fallback_model"):
-        groq_models.append(CFG["llm"]["groq_fallback_model"])
-
-    for model in groq_models:
+    # Groq primary
+    for model in [CFG["llm"]["groq_model"], CFG["llm"].get("groq_fallback_model")]:
+        if not model:
+            continue
         try:
-            print(f"[ai] Groq primary: {model}", flush=True)
+            print(f"[ai] Groq: {model}", flush=True)
             return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"},
                          model, system, user)
         except Exception as e:
             print(f"[ai] Groq failed ({model}): {e}", flush=True)
             errors.append(f"groq/{model}: {e}")
-
-    # --- 2. OpenRouter backup (free models only) ---
+    # OpenRouter backup (free models)
     for model in CFG["llm"]["openrouter_models"]:
         try:
-            print(f"[ai] OpenRouter backup: {model}", flush=True)
+            print(f"[ai] OpenRouter: {model}", flush=True)
             return _chat(OR_URL, {
                 "Authorization": f"Bearer {ORKEY}",
                 "HTTP-Referer": "https://github.com/",
@@ -53,30 +49,40 @@ def llm(system, user):
         except Exception as e:
             print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
             errors.append(f"openrouter/{model}: {e}")
-
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
-def transcribe(mp3_path):
-    print("[ai] transcribing audio with Groq Whisper...", flush=True)
-    with open(mp3_path, "rb") as f:
-        r = requests.post(
-            GROQ_AUDIO,
-            headers={"Authorization": f"Bearer {GROQ}"},
-            files={"file": ("audio.mp3", f, "audio/mpeg")},
-            data={
-                "model": CFG["llm"]["groq_whisper_model"],
-                "response_format": "verbose_json",
-                "timestamp_granularities[]": "segment",
-            },
-            timeout=600,
-        )
-    if not r.ok:
-        raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
-    data = r.json()
-    segs = [{"start": s["start"], "end": s["end"], "text": s["text"].strip()}
-            for s in data.get("segments", [])]
-    print(f"[ai] transcript done: {len(segs)} segments", flush=True)
-    return segs
+def transcribe(chunks):
+    """Transcribe a list of {'path': ..., 'start': ...} chunks."""
+    print(f"[ai] transcribing {len(chunks)} audio chunk(s)...", flush=True)
+    all_segs = []
+    for ch in chunks:
+        path = ch["path"]
+        offset = ch.get("start", 0.0)
+        print(f"[ai] sending {os.path.basename(path)} (offset {offset:.0f}s)...", flush=True)
+        with open(path, "rb") as f:
+            r = requests.post(
+                GROQ_AUDIO,
+                headers={"Authorization": f"Bearer {GROQ}"},
+                files={"file": ("audio.mp3", f, "audio/mpeg")},
+                data={
+                    "model": CFG["llm"]["groq_whisper_model"],
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": "segment",
+                },
+                timeout=600,
+            )
+        if not r.ok:
+            raise RuntimeError(f"whisper {r.status_code}: {r.text[:300]}")
+        data = r.json()
+        for s in data.get("segments", []):
+            all_segs.append({
+                "start": s["start"] + offset,
+                "end": s["end"] + offset,
+                "text": s["text"].strip(),
+            })
+    all_segs.sort(key=lambda x: x["start"])
+    print(f"[ai] transcript done: {len(all_segs)} segments", flush=True)
+    return all_segs
 
 SYSTEM = (
     "You are a viral short-form video editor. Given a timestamped transcript, "
