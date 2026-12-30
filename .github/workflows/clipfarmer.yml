@@ -45,7 +45,8 @@ jobs:
           else
             : > cookies.txt
           fi
-
+      - name: Install ytagent fallback
+        run: pip install ytagent-cli
       - name: Run ClipFarmer
         env:
           PYTHONUNBUFFERED: "1"
