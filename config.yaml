@@ -5,13 +5,14 @@ channels:
     name: "ishowspeed"
   - handle: "hydraSzn"
     name: "hydraSzn"
+
 clip:
   min_duration: 20
   max_duration: 58
   max_clips_per_video: 2
   width: 1080
   height: 1920
-  blur: 20
+  blur: 30
   burn_subtitles: true
 
 live:
@@ -34,6 +35,6 @@ upload:
   description_footer: "\n\nFull video: {source_url}"
 
 run:
-  max_videos_per_run: 2
-  max_total_clips: 1
+  max_videos_per_run: 20
+  max_total_clips: 100
   first_run_backfill: false
