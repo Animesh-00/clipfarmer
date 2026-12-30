@@ -1,18 +1,85 @@
 import os, glob, subprocess, time
 from .config import CFG
 
+def _parse_bytes(s):
+    s = s.strip()
+    for unit, mult in [("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024), ("B", 1)]:
+        if s.endswith(unit):
+            return float(s[:-len(unit)].strip()) * mult
+    return 0.0
+
+def _download_with_progress(cmd, url, timeout=1800):
+    """Run yt-dlp and print a clean, single updating-style progress bar."""
+    full_cmd = cmd + [url]
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    total_bytes = 0.0
+    last_line = ""
+    last_pct = -1
+    last_print = 0.0
+    tail = []
+
+    def render(pct, size_str, speed, eta):
+        width = 28
+        filled = int(width * pct / 100)
+        bar = "█" * filled + "░" * (width - filled)
+        line = f"[media] ⬇️  [{bar}] {pct:5.1f}% | {size_str} | {speed} | ETA {eta}"
+        print(line, flush=True)
+
+    start = time.time()
+    for line in proc.stdout:
+        line = line.rstrip()
+        if not line:
+            continue
+        last_line = line
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
+
+        # Parse yt-dlp --newline output:
+        # [download]  42.3% of 123.45MiB at 5.12MiB/s ETA 00:12
+        if line.startswith("[download]") and "%" in line and "of" in line:
+            try:
+                parts = line.replace("[download]", "").strip().split()
+                pct = float(parts[0].replace("%", ""))
+                total_bytes = _parse_bytes(parts[2])
+                speed = parts[4] if len(parts) > 4 and parts[3] == "at" else "?"
+                eta = parts[6] if len(parts) > 6 and parts[5] == "ETA" else "?"
+                size_str = parts[2]
+
+                now = time.time()
+                # Update every 5% or every 2 seconds so logs stay clean
+                if pct - last_pct >= 5 or (now - last_print) >= 2.0:
+                    render(pct, size_str, speed, eta)
+                    last_pct = pct
+                    last_print = now
+            except Exception:
+                pass
+        elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
+            print(f"[media] 🔄 {line}", flush=True)
+
+    proc.wait(timeout=timeout)
+    if proc.returncode == 0 and last_pct < 100:
+        render(100.0, f"{total_bytes/(1024**2):.1f}MiB" if total_bytes else "done", "done", "00:00")
+
+    return proc.returncode, "\n".join(tail), time.time() - start
+
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tpl = os.path.join(out_dir, "source.%(ext)s")
 
     cmd = [
         "yt-dlp",
-        # Prefer 1080p H.264 (avc1) + m4a so it's fast & high quality
         "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]",
         "--merge-output-format", "mp4",
         "--no-warnings",
-        "--quiet",
-        "--no-progress",
+        "--newline",
         "--force-ipv4",
         "--retries", "5",
         "--fragment-retries", "5",
@@ -26,11 +93,10 @@ def download_video(url, out_dir):
         cmd += ["--cookies", "cookies.txt"]
 
     print(f"[media] ⬇️  Downloading source video...", flush=True)
-    t0 = time.time()
-    r = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=1800)
+    code, tail, elapsed = _download_with_progress(cmd, url)
 
-    if r.returncode != 0:
-        raise RuntimeError(f"yt-dlp failed: {r.stderr[-500:]}")
+    if code != 0:
+        raise RuntimeError(f"yt-dlp failed: {tail[-500:]}")
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
@@ -40,7 +106,7 @@ def download_video(url, out_dir):
         mp4 = candidates[0]
 
     size_mb = os.path.getsize(mp4) / (1024 * 1024)
-    print(f"[media] ✅ Downloaded {size_mb:.1f} MB in {time.time() - t0:.1f}s", flush=True)
+    print(f"[media] ✅ Downloaded {size_mb:.1f} MB in {elapsed:.1f}s", flush=True)
     return mp4
 
 def extract_audio(video_path, out_mp3):
@@ -96,11 +162,6 @@ def make_clip(src, start, end, out_path, srt_path=None):
     print(f"[media] 🎬 Rendering HQ vertical clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
-    # High-quality vertical layout:
-    # - Blurred background (heavy blur so it doesn't distract)
-    # - Sharp foreground scaled up to fit width cleanly
-    # - Subtle sharpening on foreground
-    # - Bold, readable, centered/upper-mid captions
     fc = (
         f"[0:v]split[bg][fg];"
         f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,"
@@ -119,18 +180,39 @@ def make_clip(src, start, end, out_path, srt_path=None):
         )
     fc += "[outv]"
 
-    subprocess.run(
-        ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
-         "-t", f"{dur:.3f}",
-         "-filter_complex", fc,
-         "-map", "[outv]", "-map", "0:a?",
-         "-c:v", "libx264", "-preset", "slow", "-crf", "18",
-         "-profile:v", "high", "-level", "4.2",
-         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-         out_path],
-        check=True, capture_output=True,
-    )
+    # Run ffmpeg with progress output
+    ff_cmd = [
+        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
+        "-t", f"{dur:.3f}",
+        "-filter_complex", fc,
+        "-map", "[outv]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+        "-profile:v", "high", "-level", "4.2",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        out_path,
+    ]
+    proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    last_pct = -1
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("out_time_ms="):
+            try:
+                ms = int(line.split("=")[1])
+                pct = min(100.0, (ms / 1_000_000) / dur * 100)
+                if pct - last_pct >= 10:
+                    width = 24
+                    filled = int(width * pct / 100)
+                    bar = "█" * filled + "░" * (width - filled)
+                    print(f"[media] 🎬 [{bar}] {pct:5.1f}%", flush=True)
+                    last_pct = pct
+            except Exception:
+                pass
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg clip rendering failed")
+
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
     print(f"[media] ✅ Clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
     return out_path
