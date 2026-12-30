@@ -1,16 +1,74 @@
 import os, glob, subprocess, time
 from .config import CFG
 
-def _run(cmd, timeout=1800):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-
 def _duration(path):
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", path],
-        capture_output=True, text=True,
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(r.stdout.strip() or 0)
+    except Exception:
+        return 0.0
+
+def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
+    """Run cmd, stream output, parse yt-dlp progress, print heartbeat if quiet."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
-    return float(r.stdout.strip() or 0)
+    tail = []
+    last_pct = -1
+    last_print = 0.0
+    last_line_time = time.time()
+    start = time.time()
+
+    def emit_bar(pct, size, speed, eta):
+        w = 28
+        filled = int(w * pct / 100)
+        bar = "█" * filled + "░" * (w - filled)
+        print(f"[media] ⬇️  [{bar}] {pct:5.1f}% | {size} | {speed} | ETA {eta}", flush=True)
+
+    for line in proc.stdout:
+        line = line.rstrip()
+        if not line:
+            continue
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
+        last_line_time = time.time()
+
+        if line.startswith("[download]") and "%" in line and "of" in line:
+            try:
+                parts = line.replace("[download]", "").strip().split()
+                pct = float(parts[0].replace("%", ""))
+                size = parts[2]
+                speed = parts[4] if len(parts) > 4 and parts[3] == "at" else "?"
+                eta = parts[6] if len(parts) > 6 and parts[5] == "ETA" else "?"
+                now = time.time()
+                if pct - last_pct >= 5 or now - last_print >= 2.0:
+                    emit_bar(pct, size, speed, eta)
+                    last_pct = pct
+                    last_print = now
+            except Exception:
+                pass
+        elif line.startswith("[Merger]"):
+            print(f"[media] 🔄 {line}", flush=True)
+        elif line.startswith("ERROR"):
+            print(f"[media] ❌ {line[:200]}", flush=True)
+
+    # Wait with heartbeat in case child hangs
+    while proc.poll() is None:
+        time.sleep(2)
+        if time.time() - last_line_time > 10:
+            print(f"[media] … still working ({label}, {time.time() - start:.0f}s elapsed)", flush=True)
+            last_line_time = time.time()
+
+    return proc.returncode, "\n".join(tail), time.time() - start
 
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
@@ -41,17 +99,21 @@ def download_video(url, out_dir):
 
     last_err = ""
     for client in ["web", "android_vr", "ios", "tv"]:
-        print(f"[media] yt-dlp client={client}", flush=True)
+        print(f"[media] ▶ trying client={client}", flush=True)
         try:
-            r = _run(base + ["--extractor-args", f"youtube:player_client={client}", url])
+            code, tail, elapsed = _run_streaming(
+                base + ["--extractor-args", f"youtube:player_client={client}", url],
+                label=f"client={client}",
+            )
         except subprocess.TimeoutExpired:
-            print(f"[media] client={client} timed out", flush=True)
+            print(f"[media] ⏱ client={client} timed out", flush=True)
             continue
 
-        if r.returncode == 0:
+        if code == 0:
+            print(f"[media] ✅ client={client} succeeded in {elapsed:.1f}s", flush=True)
             break
-        last_err = (r.stderr or "")[-500:]
-        print(f"[media] client={client} failed: {last_err[:160]}", flush=True)
+        last_err = tail[-500:]
+        print(f"[media] ✖ client={client} failed in {elapsed:.1f}s: {last_err[:200]}", flush=True)
     else:
         raise RuntimeError(f"yt-dlp failed on all clients: {last_err}")
 
@@ -61,11 +123,15 @@ def download_video(url, out_dir):
         if not candidates:
             raise RuntimeError("yt-dlp finished but no source file was created")
         mp4 = candidates[0]
+
+    size_mb = os.path.getsize(mp4) / (1024 * 1024)
+    print(f"[media] ✅ source ready ({size_mb:.1f} MB)", flush=True)
     return mp4
 
 def extract_audio_chunks(video_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     mp3 = os.path.join(out_dir, "audio.mp3")
+    print("[media] 🎧 Extracting audio...", flush=True)
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000",
          "-b:a", "32k", mp3],
@@ -79,7 +145,7 @@ def extract_audio_chunks(video_path, out_dir):
         return [{"path": mp3, "start": 0.0}]
 
     dur = _duration(mp3)
-    chunk_sec = 1200  # 20-minute chunks
+    chunk_sec = 1200
     chunks = []
     start = 0.0
     idx = 0
@@ -135,7 +201,7 @@ def make_clip(src, start, end, out_path, srt_path=None):
     c = CFG["clip"]
     W, H = c["width"], c["height"]
     dur = end - start
-    print(f"[media] 🎬 Rendering HQ vertical clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    print(f"[media] 🎬 Rendering clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
 
     fc = (
@@ -156,7 +222,7 @@ def make_clip(src, start, end, out_path, srt_path=None):
         )
     fc += "[outv]"
 
-    subprocess.run(
+    proc = subprocess.Popen(
         ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
          "-t", f"{dur:.3f}",
          "-filter_complex", fc,
@@ -165,9 +231,30 @@ def make_clip(src, start, end, out_path, srt_path=None):
          "-profile:v", "high", "-level", "4.2",
          "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+         "-progress", "pipe:1", "-nostats",
          out_path],
-        check=True, capture_output=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
     )
+    last_pct = -1
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("out_time_ms="):
+            try:
+                ms = int(line.split("=")[1])
+                pct = min(100.0, (ms / 1_000_000) / dur * 100)
+                if pct - last_pct >= 10:
+                    w = 24
+                    filled = int(w * pct / 100)
+                    bar = "█" * filled + "░" * (w - filled)
+                    print(f"[media] 🎬 [{bar}] {pct:5.1f}%", flush=True)
+                    last_pct = pct
+            except Exception:
+                pass
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg clip rendering failed")
+
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
     print(f"[media] ✅ Clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
     return out_path
