@@ -16,7 +16,7 @@ def _json_from(text):
 
 def _chat(url, headers, model, system, user, timeout=180):
     r = requests.post(url, headers=headers, timeout=timeout, json={
-        "model": model, "temperature": 0.4,
+        "model": model, "temperature": 0.35, "max_tokens": 2048,
         "messages": [{"role": "system", "content": system},
                      {"role": "user",   "content": user}],
     })
@@ -26,7 +26,8 @@ def _chat(url, headers, model, system, user, timeout=180):
 
 def llm(system, user):
     errors = []
-    for model in [CFG["llm"]["groq_model"], CFG["llm"].get("groq_fallback_model")]:
+    groq_models = [CFG["llm"]["groq_model"]] + CFG["llm"].get("groq_fallback_models", [])
+    for model in groq_models:
         if not model:
             continue
         try:
@@ -52,7 +53,7 @@ def llm(system, user):
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
 def transcribe(chunks):
-    print(f"[ai] transcribing {len(chunks)} audio chunk(s)...", flush=True)
+    print(f"[ai] transcribing {len(chunks)} audio chunk(s) with {CFG['llm']['groq_whisper_model']}...", flush=True)
     all_segs = []
     for idx, ch in enumerate(chunks, 1):
         path = ch["path"]
@@ -87,16 +88,18 @@ def transcribe(chunks):
     return all_segs
 
 SYSTEM = (
-    "You are a viral short-form video editor. Given a timestamped transcript, "
-    "pick the most engaging, self-contained moments. Each must make sense without "
-    "the rest of the video. Avoid intros, outros, sponsor reads, and anything that "
-    "relies on visuals you cannot see described. Return ONLY valid JSON."
+    "You are an elite short-form video editor. You ONLY pick moments that make 100% sense "
+    "as a standalone clip, with a strong hook in the first 3 seconds, a clear mini-story or payoff, "
+    "and zero dependence on earlier context. If a moment needs background info, reject it. "
+    "Score each candidate 1-10 for standalone quality and virality. Only return clips scored >= 7. "
+    "Return ONLY valid JSON, no markdown, no extra text."
 )
 
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] asking LLM to pick up to {n} clips...", flush=True)
-    # Cap transcript length so we don't blow token limits on long podcasts
-    max_segs = 600
+
+    # Keep transcript within token budget
+    max_segs = 500
     if len(segments) > max_segs:
         print(f"[ai] transcript has {len(segments)} segments, trimming to {max_segs}", flush=True)
         segments = segments[:max_segs]
@@ -104,21 +107,48 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
     transcript = "\n".join(
         f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments
     )
-    user = f"""Video title: {source_title}
+    user = f"""Source video title: {source_title}
 
 Transcript:
 {transcript}
 
-Return a JSON array of at most {n} clips, each:
-{{"start": <seconds, float>, "end": <seconds, float>, "hook": "<title-case hook <=60 chars>", "title": "<YouTube title <=90 chars>", "summary": "<one sentence>"}}
+Pick at most {n} clips. Each clip MUST be self-contained (a viewer who never saw the source video must still understand and enjoy it).
+Duration must be between {min_s} and {max_s} seconds, aligned to transcript segment boundaries.
+
+Return a JSON array of objects with these exact keys:
+{{
+  "start": <float seconds>,
+  "end": <float seconds>,
+  "score": <int 1-10>,
+  "hook": "<punchy 3-6 word hook, title case, no ALL CAPS>",
+  "title": "<YouTube Shorts title <= 85 chars>",
+  "summary": "<one sentence describing the moment>"
+}}
 
 Rules:
-- duration must be between {min_s} and {max_s} seconds
-- start and end must align to transcript segment boundaries
-- hooks should be curiosity/emotion driven, no clickbait all-caps
-- if nothing is good, return []
+- Drop anything scored below 7.
+- Reject intros, outros, sponsor reads, mid-conversation fragments, and jokes that need setup.
+- Prefer clips with a clear beginning, middle, and punchline/payoff.
+- If nothing qualifies, return [].
 """
     raw = llm(SYSTEM, user)
     clips = _json_from(raw)
-    print(f"[ai] LLM returned {len(clips)} clip candidates", flush=True)
-    return clips
+
+    # Filter low scores and invalid ranges
+    good = []
+    for cl in clips:
+        try:
+            score = int(cl.get("score", 0))
+            start = float(cl["start"])
+            end = float(cl["end"])
+            if score < 7:
+                continue
+            if end - start < min_s or end - start > max_s:
+                continue
+            cl["start"], cl["end"] = start, end
+            good.append(cl)
+        except Exception:
+            continue
+
+    print(f"[ai] LLM returned {len(clips)} candidates, {len(good)} passed quality filter", flush=True)
+    return good[:n]
