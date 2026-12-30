@@ -1,11 +1,10 @@
 channels:
+  - handle: "hydraSzn"
+    name: "hydraSzn"
   - handle: "MrBeast"
     name: "MrBeast"
   - handle: "ishowspeed"
     name: "ishowspeed"
-  - handle: "hydraSzn"
-    name: "hydraSzn"
-
 clip:
   min_duration: 20
   max_duration: 58
