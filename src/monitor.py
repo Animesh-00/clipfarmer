@@ -19,9 +19,6 @@ def new_videos(handle, state, backfill=False):
     out = []
     entries = feed.entries or []
 
-    if backfill and not state.get("initialized"):
-        entries = entries[:1]
-
     for e in entries:
         vid = e.yt_videoid
         if vid in state["seen_videos"]:
@@ -40,6 +37,7 @@ def new_videos(handle, state, backfill=False):
             "url": f"https://www.youtube.com/watch?v={vid}",
             "channel": handle,
         })
+
     return out
 
 def live_video_id(handle):
