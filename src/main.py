@@ -32,20 +32,22 @@ def process_video(video, state, budget):
         segs = []
         clips = []
 
-        # 1) Try Groq Whisper full/chunked transcript
+        # 1) Try Groq Whisper transcript
         try:
             chunks = media.extract_audio_chunks(src, work)
             if chunks:
                 segs = ai.transcribe(chunks)
         except Exception as e:
-            print(f"[!] Groq Whisper unavailable ({e}) — will use local audio-energy fallback", flush=True)
+            print(f"[!] Groq Whisper unavailable ({e}) — using local fallback", flush=True)
             segs = []
 
-        # 2) Pick highlights (Groq LLM 1 call max, else local heuristic)
+        # 2) Pick highlights
         if segs:
-            clips = ai.pick_highlights(segs, video["title"], min_s, max_s, min(c["max_clips_per_video"], budget)) or []
+            clips = ai.pick_highlights(
+                segs, video["title"], min_s, max_s,
+                min(c["max_clips_per_video"], budget)
+            ) or []
         else:
-            # No transcript: pick best high-energy window locally, transcribe just that clip with faster-whisper
             w_start, w_end = media.pick_audio_window(src, work, min_s, max_s)
             segs = ai.transcribe_local_window(src, w_start, w_end, work)
             title_words = (segs[0]["text"].split()[:8] if segs else video["title"].split()[:8])
@@ -59,7 +61,6 @@ def process_video(video, state, budget):
                 "summary": (segs[0]["text"][:120] if segs else f"Highlight from {video['title']}"),
             }]
 
-        # Fallback if LLM/heuristic returned nothing
         if not clips:
             w_start, w_end = media.pick_audio_window(src, work, min_s, max_s)
             clips = [{
