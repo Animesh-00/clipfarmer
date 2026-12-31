@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install ffmpeg
+      - name: Install ffmpeg and fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core
@@ -31,24 +31,12 @@ jobs:
       - name: Install Python deps
         run: |
           pip install -U "yt-dlp[default]"
-          pip install feedparser requests PyYAML bgutil-ytdlp-pot-provider
+          pip install -r requirements.txt
 
       - name: Setup Deno (JS runtime for yt-dlp)
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-
-      - name: Setup Node (for bgutil POT provider)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Start bgutil POT provider server
-        run: |
-          # Download prebuilt bgutil server or run via npx in background
-          npx --yes bgutil-ytdlp-pot-provider server > /tmp/pot.log 2>&1 &
-          sleep 4
-          cat /tmp/pot.log || true
 
       - name: Decode cookies
         run: |
