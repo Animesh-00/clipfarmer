@@ -1,48 +1,70 @@
-channels:
-  - handle: "HydraSZN"
-    name: "HydraSZN"
-  - handle: "MrBeast"
-    name: "MrBeast"
+name: ClipFarmer
 
-download_height: 1080
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
 
-clip:
-  min_duration: 18
-  max_duration: 58
-  max_clips_per_video: 2
-  width: 1080
-  height: 1920
-  blur: 40
-  burn_subtitles: true
-  subtitle_margin_v: 130
-  subtitle_font_size: 18
-  watermark_text: "youtube.com/@theusernameistakenbutiamnot"
-  watermark_margin_v: 54
-  watermark_font_size: 12
-  bg_music_volume: 0.18
-  auto_phonk_bed: true
+permissions:
+  contents: write
 
-live:
-  enabled: true
+concurrency:
+  group: clipfarmer
+  cancel-in-progress: false
 
-llm:
-  # Groq primary (single compact call per video, fallback to local heuristic on 429/TPD)
-  groq_model: "openai/gpt-oss-20b"
-  groq_fallback_models:
-    - "openai/gpt-oss-120b"
-  groq_whisper_model: "whisper-large-v3"
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
 
-  # Disabled dead 404 models
-  openrouter_models: []
-  openrouter_auto: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-upload:
-  privacy: "public"
-  category_id: "24"
-  title_suffix: " #shorts"
-  description_footer: "\n\nFull video: {source_url}\nChannel: https://www.youtube.com/@theusernameistakenbutiamnot"
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-run:
-  max_videos_per_run: 1
-  max_total_clips: 1
-  first_run_backfill: false
+      - name: Install Python deps
+        run: |
+          pip install -U "yt-dlp[default]"
+          pip install -r requirements.txt
+
+      - name: Setup Deno (JS runtime for yt-dlp)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Decode cookies
+        run: |
+          if [ -n "${{ secrets.YT_COOKIES }}" ]; then
+            CLEAN_COOKIES=$(echo "${{ secrets.YT_COOKIES }}" | tr -d '[:space:]')
+            echo "$CLEAN_COOKIES" | base64 --decode -i > cookies.txt
+            sed -i 's/\r$//' cookies.txt
+            echo "Cookies size: $(wc -c < cookies.txt) bytes"
+            head -n 2 cookies.txt
+          else
+            : > cookies.txt
+            echo "No YT_COOKIES secret set"
+          fi
+
+      - name: Run ClipFarmer
+        env:
+          PYTHONUNBUFFERED: "1"
+          GROQ_API_KEY:        ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY:  ${{ secrets.OPENROUTER_API_KEY }}
+          YT_CLIENT_ID:        ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET:    ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN:    ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python -m src.main
+
+      - name: Persist state
+        run: |
+          git config user.name  "clipfarmer-bot"
+          git config user.email "clipfarmer-bot@users.noreply.github.com"
+          git add state.json
+          git diff --staged --quiet || git commit -m "chore: state update [skip ci]"
+          git push
