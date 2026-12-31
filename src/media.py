@@ -121,6 +121,7 @@ def download_video(url, out_dir):
         "--socket-timeout", "30",
         "--no-playlist",
         "--js-runtimes", "deno",
+        "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
         "-o", tpl,
     ]
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
