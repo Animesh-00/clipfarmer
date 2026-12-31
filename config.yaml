@@ -2,6 +2,9 @@ channels:
   - handle: "MrBeast"
     name: "MrBeast"
 
+# Set this to a direct YouTube URL to force-process one specific long video immediately (leave "" normally)
+force_video_url: ""
+
 download_height: 1080
 
 clip:
@@ -20,7 +23,7 @@ clip:
   auto_phonk_bed: true
 
 live:
-  enabled: true
+  enabled: false
 
 llm:
   groq_model: "openai/gpt-oss-20b"
