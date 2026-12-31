@@ -20,29 +20,56 @@ def process_video(video, state, budget):
         src = media.download_video(video["url"], work)
 
         dur = _duration(src)
-        if 0 < dur < 180:
-            print(f"[!] skipping short video ({dur:.1f}s < 180s)", flush=True)
+        if 0 < dur < 90:
+            print(f"[!] skipping very short video ({dur:.1f}s < 90s)", flush=True)
             st.mark_video(state, video["id"])
             st.save(state)
             return budget
 
-        chunks = media.extract_audio_chunks(src, work)
-        if not chunks:
-            print("[!] no audio chunks produced, skipping", flush=True)
-            return budget
-
-        print("[ai] 🎙️ Transcribing with Groq Whisper...", flush=True)
-        segs = ai.transcribe(chunks)
-        if not segs:
-            print("[!] empty transcript", flush=True)
-            return budget
-
         c = CFG["clip"]
-        print("[ai] 🤖 Picking highlights...", flush=True)
-        clips = ai.pick_highlights(
-            segs, video["title"], c["min_duration"], c["max_duration"],
-            min(c["max_clips_per_video"], budget),
-        ) or []
+        min_s = c.get("min_duration", 18)
+        max_s = c.get("max_duration", 58)
+        segs = []
+        clips = []
+
+        # 1) Try Groq Whisper full/chunked transcript
+        try:
+            chunks = media.extract_audio_chunks(src, work)
+            if chunks:
+                segs = ai.transcribe(chunks)
+        except Exception as e:
+            print(f"[!] Groq Whisper unavailable ({e}) — will use local audio-energy fallback", flush=True)
+            segs = []
+
+        # 2) Pick highlights (Groq LLM 1 call max, else local heuristic)
+        if segs:
+            clips = ai.pick_highlights(segs, video["title"], min_s, max_s, min(c["max_clips_per_video"], budget)) or []
+        else:
+            # No transcript: pick best high-energy window locally, transcribe just that clip with faster-whisper
+            w_start, w_end = media.pick_audio_window(src, work, min_s, max_s)
+            segs = ai.transcribe_local_window(src, w_start, w_end, work)
+            title_words = (segs[0]["text"].split()[:8] if segs else video["title"].split()[:8])
+            title = " ".join(title_words).strip(" .,!?") or video["title"][:60]
+            clips = [{
+                "start": w_start,
+                "end": w_end,
+                "score": 8,
+                "hook": title[:45],
+                "title": (title + " #shorts")[:85],
+                "summary": (segs[0]["text"][:120] if segs else f"Highlight from {video['title']}"),
+            }]
+
+        # Fallback if LLM/heuristic returned nothing
+        if not clips:
+            w_start, w_end = media.pick_audio_window(src, work, min_s, max_s)
+            clips = [{
+                "start": w_start,
+                "end": w_end,
+                "score": 7,
+                "hook": video["title"][:45],
+                "title": (video["title"][:75] + " #shorts")[:85],
+                "summary": f"Highlight from {video['title']}",
+            }]
 
         for i, cl in enumerate(clips):
             if budget <= 0:
@@ -52,7 +79,10 @@ def process_video(video, state, budget):
                 continue
 
             srt = os.path.join(work, f"sub{i}.srt")
-            media.write_srt(segs, cl["start"], cl["end"], srt)
+            if segs:
+                media.write_srt(segs, cl["start"], cl["end"], srt)
+            else:
+                srt = None
 
             out = os.path.join(work, f"clip{i}.mp4")
             media.make_clip(src, cl["start"], cl["end"], out, srt)
@@ -77,11 +107,11 @@ def process_video(video, state, budget):
                 st.save(state)
                 print(f"[+] uploaded {vid} — {title}", flush=True)
                 budget -= 1
-                time.sleep(30)
+                time.sleep(20)
             except Exception as e:
                 print(f"[!] upload failed: {e}", flush=True)
                 if "quotaExceeded" in str(e):
-                    print("[!] quota hit, ending run", flush=True)
+                    print("[!] YouTube quota hit, ending run", flush=True)
                     budget = 0
 
         return budget
