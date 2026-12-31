@@ -32,7 +32,6 @@ def process_video(video, state, budget):
         segs = []
         clips = []
 
-        # 1) Try Groq Whisper transcript
         try:
             chunks = media.extract_audio_chunks(src, work)
             if chunks:
@@ -41,7 +40,6 @@ def process_video(video, state, budget):
             print(f"[!] Groq Whisper unavailable ({e}) — using local fallback", flush=True)
             segs = []
 
-        # 2) Pick highlights
         if segs:
             clips = ai.pick_highlights(
                 segs, video["title"], min_s, max_s,
@@ -125,6 +123,23 @@ def main():
     budget = run["max_total_clips"]
     processed_videos = 0
 
+    force_url = (CFG.get("force_video_url") or "").strip()
+    if force_url:
+        vid = ""
+        if "v=" in force_url:
+            vid = force_url.split("v=")[-1].split("&")[0]
+        else:
+            vid = force_url.rstrip("/").split("/")[-1]
+        print(f"[*] FORCE processing {force_url}", flush=True)
+        budget = process_video({
+            "id": vid or "forced",
+            "title": f"Forced clip {vid}",
+            "url": force_url,
+            "channel": "forced",
+        }, state, budget)
+        print(f"[done] budget left: {budget}", flush=True)
+        return
+
     if CFG["live"]["enabled"]:
         for ch in CFG["channels"]:
             try:
@@ -146,6 +161,10 @@ def main():
             st.save(state)
         except Exception as e:
             print(f"[!] monitor failed for {ch['handle']}: {e}", flush=True)
+            continue
+
+        if not vids:
+            print(f"[monitor] {ch['handle']}: 0 new long-form videos to process", flush=True)
             continue
 
         for v in vids:
