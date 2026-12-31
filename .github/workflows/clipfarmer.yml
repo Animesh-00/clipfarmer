@@ -34,11 +34,26 @@ jobs:
         run: |
           pip install -U "yt-dlp[default]"
           pip install -r requirements.txt
+          pip install ytagent-cli
 
       - name: Setup Deno (JS runtime for yt-dlp)
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      - name: Start bgutil POT provider (Docker)
+        run: |
+          docker run --name bgutil-provider -d --init \
+            -p 127.0.0.1:4416:4416 \
+            brainicism/bgutil-ytdlp-pot-provider:latest
+          sleep 5
+          curl -s http://127.0.0.1:4416/ping || true
+        # The provider must be bound to 127.0.0.1 to avoid exposing it publicly[reference:5]
+
+      - name: Setup ytagent (bootstrap POT provider for fallback)
+        run: |
+          ytagent setup || true
+          ytagent doctor || true
 
       - name: Decode cookies
         run: |
