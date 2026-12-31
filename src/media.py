@@ -77,8 +77,7 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
     return proc.returncode, "\n".join(tail), time.time() - start
 
 def _ytagent_download(url, out_dir):
-    """Fallback 3rd-party downloader using 13-tier bypass chain (Cobalt/Piped/Invidious/yt-dlp variants)."""
-    print(f"[media] ⚠️ yt-dlp blocked by bot check — switching to ytagent fallback...", flush=True)
+    print("[media] ⚠️ yt-dlp blocked by bot check — switching to ytagent fallback...", flush=True)
     cmd = ["ytagent", "download", url, "--out-dir", out_dir]
     try:
         code, tail, elapsed = _run_streaming(cmd, timeout=1800, label="ytagent")
@@ -88,12 +87,10 @@ def _ytagent_download(url, out_dir):
     if code != 0:
         raise RuntimeError(f"ytagent failed: {tail[-500:]}")
 
-    # ytagent saves files as <video_id>.mp4 or similar in out_dir
     mp4_candidates = glob.glob(os.path.join(out_dir, "*.mp4"))
     if not mp4_candidates:
         raise RuntimeError("ytagent finished but no .mp4 was created")
 
-    # copy/move to standard source.mp4 path expected by the rest of the pipeline
     dest = os.path.join(out_dir, "source.mp4")
     if os.path.abspath(mp4_candidates[0]) != os.path.abspath(dest):
         shutil.copyfile(mp4_candidates[0], dest)
@@ -147,17 +144,307 @@ def download_video(url, out_dir):
         last_err = tail[-500:]
         print(f"[media] ✖ client={client} failed: {last_err[:200]}", flush=True)
     else:
-        # All yt-dlp clients blocked — use ytagent fallback
         return _ytagent_download(url, out_dir)
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
         candidates = glob.glob(os.path.join(out_dir, "source.*"))
         if not candidates:
-            # if yt-dlp succeeded but saved differently, try ytagent
             return _ytagent_download(url, out_dir)
         mp4 = candidates[0]
 
     size_mb = os.path.getsize(mp4) / (1024 * 1024)
     print(f"[media] ✅ source ready ({size_mb:.1f} MB)", flush=True)
     return mp4
+
+def extract_audio_chunks(video_path, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    mp3 = os.path.join(out_dir, "audio.mp3")
+    print("[media] 🎧 Extracting audio...", flush=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000",
+         "-b:a", "32k", mp3],
+        check=True, capture_output=True,
+    )
+    size_mb = os.path.getsize(mp3) / (1024 * 1024)
+    print(f"[media] audio size: {size_mb:.2f} MB", flush=True)
+
+    max_bytes = 24 * 1024 * 1024
+    if os.path.getsize(mp3) <= max_bytes:
+        return [{"path": mp3, "start": 0.0}]
+
+    dur = _duration(mp3)
+    chunk_sec = 1200
+    chunks = []
+    start = 0.0
+    idx = 0
+    while start < dur:
+        out = os.path.join(out_dir, f"chunk_{idx}.mp3")
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-t", f"{chunk_sec:.3f}",
+             "-i", mp3, "-ac", "1", "-ar", "16000", "-b:a", "32k", out],
+            check=True, capture_output=True,
+        )
+        chunks.append({"path": out, "start": start})
+        start += chunk_sec
+        idx += 1
+    print(f"[media] split audio into {len(chunks)} chunks", flush=True)
+    return chunks
+
+def pick_audio_window(video_path, work_dir, min_s=20, max_s=42):
+    print("[media] 🔍 scanning audio energy to pick high-energy clip window...", flush=True)
+    wav = os.path.join(work_dir, "scan.wav")
+    subprocess.run([
+        "ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "8000",
+        "-c:a", "pcm_s16le", wav
+    ], check=True, capture_output=True)
+
+    with wave.open(wav, "rb") as wf:
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        data = array.array("h")
+        data.frombytes(wf.readframes(nframes))
+
+    total_dur = len(data) / sr
+    win_s = min(max_s, max(min_s + 4, 30))
+    if total_dur <= win_s:
+        return 0.0, min(total_dur, win_s)
+
+    rms = []
+    for i in range(0, len(data), sr):
+        chunk = data[i:i + sr]
+        if not chunk:
+            break
+        energy = sum(x * x for x in chunk) / len(chunk)
+        rms.append(math.sqrt(energy))
+
+    start_min = min(12, int(total_dur * 0.1))
+    start_max = max(start_min, int(total_dur) - win_s - 12)
+    if start_max <= start_min:
+        return start_min, start_min + win_s
+
+    best_score = -1.0
+    best_start = start_min
+    for b in range(start_min, min(len(rms) - win_s, start_max) + 1):
+        seg = rms[b:b + win_s]
+        if not seg:
+            continue
+        mean = sum(seg) / len(seg)
+        var = sum((x - mean) ** 2 for x in seg) / len(seg)
+        score = mean + math.sqrt(var) * 0.6
+        if score > best_score:
+            best_score = score
+            best_start = b
+
+    print(f"[media] picked high-energy window {best_start:.1f}s → {best_start + win_s:.1f}s", flush=True)
+    return float(best_start), float(best_start + win_s)
+
+def _fmt(t):
+    h, rem = divmod(t, 3600)
+    m, s = divmod(rem, 60)
+    return f"{int(h):02d}:{int(m):02d}:{s:06.3f}".replace(".", ",")
+
+def _chunk_words(text, words_per_cue=3):
+    words = text.split()
+    out, cur = [], []
+    for w in words:
+        cur.append(w)
+        if len(cur) >= words_per_cue:
+            out.append(" ".join(cur))
+            cur = []
+    if cur:
+        out.append(" ".join(cur))
+    return out or [text]
+
+def write_srt(segments, clip_start, clip_end, path):
+    lines, idx = [], 1
+    for seg in segments:
+        s, e = max(seg["start"], clip_start), min(seg["end"], clip_end)
+        if e - s < 0.05:
+            continue
+        chunks = _chunk_words(seg["text"], words_per_cue=3)
+        step = (e - s) / len(chunks)
+        for i, ch in enumerate(chunks):
+            cs, ce = s + i * step, s + (i + 1) * step
+            lines.append(
+                f"{idx}\n{_fmt(cs - clip_start)} --> {_fmt(ce - clip_start)}\n{ch.upper()}\n"
+            )
+            idx += 1
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+
+def _make_phonk_bed(out_wav, dur):
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi",
+        "-i", f"sine=frequency=55:duration={dur:.2f}",
+        "-af", "volume=0.35,tremolo=f=2.0:d=0.85",
+        "-c:a", "pcm_s16le", out_wav
+    ], check=True, capture_output=True)
+
+def make_clip(src, start, end, out_path, srt_path=None):
+    c = CFG["clip"]
+    W, H = c["width"], c["height"]
+    dur = end - start
+    print(f"[media] 🎬 Rendering AURA clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
+    t0 = time.time()
+    work_dir = os.path.dirname(out_path)
+    os.makedirs(work_dir, exist_ok=True)
+
+    if srt_path and c.get("burn_subtitles", True):
+        shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
+
+    margin_v = c.get("subtitle_margin_v", 130)
+    font_size = c.get("subtitle_font_size", 18)
+    wm_text = c.get("watermark_text", "")
+    wm_margin_v = c.get("watermark_margin_v", 54)
+    wm_font_size = c.get("watermark_font_size", 13)
+
+    font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    has_audio = _has_audio(src)
+
+    vf_parts = [
+        f"scale={W}:{H}:force_original_aspect_ratio=increase",
+        f"crop={W}:{H}",
+        "eq=contrast=1.10:saturation=1.28:brightness=0.02",
+        "colorbalance=rs=0.02:gs=-0.01:bs=0.05",
+        "unsharp=5:5:0.8:3:3:0.4",
+        "fade=t=in:st=0:d=0.12:color=white",
+    ]
+
+    if srt_path and c.get("burn_subtitles", True):
+        vf_parts.append(
+            "subtitles=subs.srt:force_style="
+            f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+            "BorderStyle=1,Outline=3,Shadow=0,"
+            f"Alignment=2,MarginV={margin_v}'"
+        )
+
+    if wm_text:
+        safe_wm = wm_text.replace(":", r"\:").replace("'", "")
+        if os.path.exists(font_regular):
+            vf_parts.append(
+                f"drawtext=fontfile={font_regular}:text='{safe_wm}':"
+                f"fontcolor=white@0.82:fontsize={wm_font_size}:"
+                "shadowcolor=black@0.85:shadowx=1:shadowy=1:"
+                f"x=(w-text_w)/2:y=h-{wm_margin_v}"
+            )
+        else:
+            vf_parts.append(
+                f"drawtext=text='{safe_wm}':"
+                f"fontcolor=white@0.82:fontsize={wm_font_size}:"
+                f"x=(w-text_w)/2:y=h-{wm_margin_v}"
+            )
+
+    vf = ",".join(vf_parts)
+
+    bg_music = None
+    for ext in [".mp3", ".m4a", ".wav"]:
+        p = os.path.join(".", f"bg_music{ext}")
+        if os.path.exists(p):
+            bg_music = p
+            break
+
+    cmd = ["ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}", "-i", src]
+    audio_args = []
+    vol = c.get("bg_music_volume", 0.18)
+
+    if bg_music:
+        cmd += ["-stream_loop", "-1", "-i", bg_music]
+        if has_audio:
+            audio_args = [
+                "-filter_complex",
+                f"[0:a]volume=1.0[voice];[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
+                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
+        else:
+            audio_args = [
+                "-filter_complex",
+                f"[1:a]volume={vol},atrim=0:{dur:.3f},alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
+    elif c.get("auto_phonk_bed", True):
+        bed = os.path.join(work_dir, "phonk_bed.wav")
+        _make_phonk_bed(bed, dur)
+        cmd += ["-i", bed]
+        if has_audio:
+            audio_args = [
+                "-filter_complex",
+                f"[0:a]volume=1.0[voice];[1:a]volume={vol}[music];"
+                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
+        else:
+            audio_args = [
+                "-filter_complex",
+                f"[1:a]volume={vol},alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
+    else:
+        audio_args = ["-map", "0:a?"]
+
+    cmd += ["-t", f"{dur:.3f}", "-vf", vf] + audio_args + [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-profile:v", "high", "-level", "4.2",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        out_path,
+    ]
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1, cwd=work_dir,
+    )
+
+    last_pct = -1
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("out_time_ms="):
+            try:
+                ms = int(line.split("=")[1])
+                pct = min(100.0, (ms / 1_000_000) / dur * 100)
+                if pct - last_pct >= 10:
+                    w = 24
+                    filled = int(w * pct / 100)
+                    bar = "█" * filled + "░" * (w - filled)
+                    print(f"[media] 🎬 [{bar}] {pct:5.1f}%", flush=True)
+                    last_pct = pct
+            except Exception:
+                pass
+
+    stderr = proc.stderr.read()
+    proc.wait()
+    if proc.returncode != 0:
+        print("[media] ⚠️ main render failed, using simple guaranteed fallback...", flush=True)
+        print(f"[media] stderr tail:\n{stderr[-1200:]}", flush=True)
+
+        simple_vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+        if srt_path and c.get("burn_subtitles", True) and os.path.exists(os.path.join(work_dir, "subs.srt")):
+            simple_vf += (
+                ",subtitles=subs.srt:force_style="
+                f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
+                "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                f"BorderStyle=1,Outline=3,Alignment=2,MarginV={margin_v}'"
+            )
+
+        simple_cmd = [
+            "ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}", "-i", src,
+            "-t", f"{dur:.3f}",
+            "-vf", simple_vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            out_path,
+        ]
+        r2 = subprocess.run(simple_cmd, capture_output=True, text=True, cwd=work_dir)
+        if r2.returncode != 0:
+            print(f"[media] fallback stderr:\n{r2.stderr[-1200:]}", flush=True)
+            raise RuntimeError("ffmpeg clip rendering failed (both main and fallback)")
+
+    size_mb = os.path.getsize(out_path) / (1024 * 1024)
+    print(f"[media] ✅ AURA clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
+    return out_path
