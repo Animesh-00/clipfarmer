@@ -76,25 +76,6 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
 
     return proc.returncode, "\n".join(tail), time.time() - start
 
-def _cobalt_fallback(url, out_dir):
-    mp4 = os.path.join(out_dir, "source.mp4")
-    for api in ["https://api.cobalt.tools/api/json", "https://co.wuk.sh/api/json"]:
-        try:
-            print(f"[media] ⚠️ trying Cobalt fallback {api}...", flush=True)
-            r = requests.post(api, json={"url": url, "vQuality": "1080"}, timeout=60,
-                              headers={"Accept": "application/json", "Content-Type": "application/json"})
-            if r.ok and "url" in r.json():
-                mp4_url = r.json()["url"]
-                with requests.get(mp4_url, stream=True, timeout=300) as dl:
-                    with open(mp4, "wb") as f:
-                        for chunk in dl.iter_content(1024 * 64):
-                            f.write(chunk)
-                print("[media] ✅ Cobalt fallback succeeded", flush=True)
-                return mp4
-        except Exception as e:
-            print(f"[media] Cobalt error: {e}", flush=True)
-    return None
-
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tpl = os.path.join(out_dir, "source.%(ext)s")
@@ -117,7 +98,6 @@ def download_video(url, out_dir):
         "--socket-timeout", "30",
         "--no-playlist",
         "--js-runtimes", "deno",
-        "--extractor-args", "youtube:fetch_pot=always",
         "-o", tpl,
     ]
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
@@ -128,7 +108,7 @@ def download_video(url, out_dir):
         print(f"[media] ▶ trying client={client}", flush=True)
         try:
             code, tail, elapsed = _run_streaming(
-                base + ["--extractor-args", f"youtube:player_client={client};fetch_pot=always", url],
+                base + ["--extractor-args", f"youtube:player_client={client}", url],
                 label=f"client={client}",
             )
         except subprocess.TimeoutExpired:
@@ -141,10 +121,7 @@ def download_video(url, out_dir):
         last_err = tail[-500:]
         print(f"[media] ✖ client={client} failed: {last_err[:200]}", flush=True)
     else:
-        mp4 = _cobalt_fallback(url, out_dir)
-        if mp4 and os.path.exists(mp4):
-            return mp4
-        raise RuntimeError(f"yt-dlp + Cobalt failed: {last_err}")
+        raise RuntimeError(f"yt-dlp failed on all clients: {last_err}")
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
@@ -192,7 +169,6 @@ def extract_audio_chunks(video_path, out_dir):
     return chunks
 
 def pick_audio_window(video_path, work_dir, min_s=20, max_s=42):
-    """Find the most energetic/dynamic 20-40s window via RMS scan (no API needed)."""
     print("[media] 🔍 scanning audio energy to pick high-energy clip window...", flush=True)
     wav = os.path.join(work_dir, "scan.wav")
     subprocess.run([
@@ -297,56 +273,50 @@ def make_clip(src, start, end, out_path, srt_path=None):
     font_size = c.get("subtitle_font_size", 18)
     wm_text = c.get("watermark_text", "")
     wm_margin_v = c.get("watermark_margin_v", 54)
-    wm_font_size = c.get("watermark_font_size", 12)
+    wm_font_size = c.get("watermark_font_size", 13)
 
+    font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
     font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    has_font = os.path.exists(font_regular)
 
     has_audio = _has_audio(src)
 
-    # 1) Aura vertical filter:
-    # Full vertical fill (never empty bars): scale to cover 1080x1920 then crop center.
-    # Glow bloom via blurred screen blend + color grade + hook flash + bottom subtitles + bottom watermark.
-    fc_parts = [
-        f"[0:v]split=2[base][glow]",
-        (f"[base]scale={W}:{H}:force_original_aspect_ratio=increase,"
-         f"crop={W}:{H},"
-         f"eq=contrast=1.10:saturation=1.25:brightness=0.01,"
-         f"unsharp=5:5:0.8:3:3:0.4[basev]"),
-        (f"[glow]scale={W}:{H}:force_original_aspect_ratio=increase,"
-         f"crop={W}:{H},boxblur=28:10,"
-         f"eq=brightness=0.14:saturation=1.8[glowv]"),
-        f"[basev][glowv]blend=all_mode=screen:all_opacity=0.20[v1]",
+    # Full vertical fill (no black bars) + aura color grade + sharpening
+    vf_parts = [
+        f"scale={W}:{H}:force_original_aspect_ratio=increase",
+        f"crop={W}:{H}",
+        "eq=contrast=1.10:saturation=1.28:brightness=0.02",
+        "colorbalance=rs=0.02:gs=-0.01:bs=0.05",
+        "unsharp=5:5:0.8:3:3:0.4",
+        "fade=t=in:st=0:d=0.12:color=white",
     ]
 
-    vchain = "[v1]fade=t=in:st=0:d=0.12:color=white"
     if srt_path and c.get("burn_subtitles", True):
-        vchain += (
-            f",subtitles=subs.srt:force_style="
+        vf_parts.append(
+            "subtitles=subs.srt:force_style="
             f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BackColour=&H99000000,BorderStyle=1,Outline=3,Shadow=0,"
+            "BorderStyle=1,Outline=3,Shadow=0,"
             f"Alignment=2,MarginV={margin_v}'"
         )
+
     if wm_text:
         safe_wm = wm_text.replace(":", r"\:").replace("'", "")
-        if has_font:
-            vchain += (
-                f",drawtext=fontfile={font_regular}:text='{safe_wm}':"
-                f"fontcolor=white@0.78:fontsize={wm_font_size}:"
+        if os.path.exists(font_regular):
+            vf_parts.append(
+                f"drawtext=fontfile={font_regular}:text='{safe_wm}':"
+                f"fontcolor=white@0.82:fontsize={wm_font_size}:"
                 "shadowcolor=black@0.85:shadowx=1:shadowy=1:"
                 f"x=(w-text_w)/2:y=h-{wm_margin_v}"
             )
         else:
-            vchain += (
-                f",drawtext=text='{safe_wm}':"
-                f"fontcolor=white@0.78:fontsize={wm_font_size}:"
+            vf_parts.append(
+                f"drawtext=text='{safe_wm}':"
+                f"fontcolor=white@0.82:fontsize={wm_font_size}:"
                 f"x=(w-text_w)/2:y=h-{wm_margin_v}"
             )
-    vchain += "[outv]"
-    fc_parts.append(vchain)
 
-    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
+    vf = ",".join(vf_parts)
+
     bg_music = None
     for ext in [".mp3", ".m4a", ".wav"]:
         p = os.path.join(".", f"bg_music{ext}")
@@ -354,42 +324,48 @@ def make_clip(src, start, end, out_path, srt_path=None):
             bg_music = p
             break
 
-    audio_map = "0:a?"
+    cmd = ["ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}", "-i", src]
+    audio_args = []
+    vol = c.get("bg_music_volume", 0.18)
+
     if bg_music:
         cmd += ["-stream_loop", "-1", "-i", bg_music]
-        vol = c.get("bg_music_volume", 0.18)
         if has_audio:
-            fc_parts.append(
-                f"[0:a]volume=1.0[voice];"
-                f"[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
+            audio_args = [
+                "-filter_complex",
+                f"[0:a]volume=1.0[voice];[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
                 f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"alimiter=limit=0.95[aout]"
-            )
+                f"alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
         else:
-            fc_parts.append(f"[1:a]volume={vol},atrim=0:{dur:.3f},alimiter=limit=0.95[aout]")
-        audio_map = "[aout]"
+            audio_args = [
+                "-filter_complex",
+                f"[1:a]volume={vol},atrim=0:{dur:.3f},alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
     elif c.get("auto_phonk_bed", True):
         bed = os.path.join(work_dir, "phonk_bed.wav")
         _make_phonk_bed(bed, dur)
         cmd += ["-i", bed]
-        vol = c.get("bg_music_volume", 0.18)
         if has_audio:
-            fc_parts.append(
-                f"[0:a]volume=1.0[voice];"
-                f"[1:a]volume={vol}[music];"
+            audio_args = [
+                "-filter_complex",
+                f"[0:a]volume=1.0[voice];[1:a]volume={vol}[music];"
                 f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"alimiter=limit=0.95[aout]"
-            )
+                f"alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
         else:
-            fc_parts.append(f"[1:a]volume={vol},alimiter=limit=0.95[aout]")
-        audio_map = "[aout]"
+            audio_args = [
+                "-filter_complex",
+                f"[1:a]volume={vol},alimiter=limit=0.95[aout]",
+                "-map", "[aout]",
+            ]
+    else:
+        audio_args = ["-map", "0:a?"]
 
-    fc = ";".join(fc_parts)
-
-    cmd += [
-        "-t", f"{dur:.3f}",
-        "-filter_complex", fc,
-        "-map", "[outv]", "-map", audio_map,
+    cmd += ["-t", f"{dur:.3f}", "-vf", vf] + audio_args + [
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-profile:v", "high", "-level", "4.2",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
@@ -422,20 +398,21 @@ def make_clip(src, start, end, out_path, srt_path=None):
     stderr = proc.stderr.read()
     proc.wait()
     if proc.returncode != 0:
-        print(f"[media] ⚠️ main render failed, running guaranteed simple fallback...", flush=True)
-        print(f"[media] main stderr tail:\n{stderr[-1200:]}", flush=True)
+        print("[media] ⚠️ main render failed, using simple guaranteed fallback...", flush=True)
+        print(f"[media] stderr tail:\n{stderr[-1200:]}", flush=True)
 
-        # Guaranteed simple vertical render fallback
         simple_vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
         if srt_path and c.get("burn_subtitles", True) and os.path.exists(os.path.join(work_dir, "subs.srt")):
             simple_vf += (
-                f",subtitles=subs.srt:force_style="
+                " ,subtitles=subs.srt:force_style="
                 f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
                 "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                 f"BorderStyle=1,Outline=3,Alignment=2,MarginV={margin_v}'"
             )
+        simple_vf = simple_vf.replace(" ,", ",")
+
         simple_cmd = [
-            "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
+            "ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}", "-i", src,
             "-t", f"{dur:.3f}",
             "-vf", simple_vf,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
