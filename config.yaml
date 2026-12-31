@@ -1,6 +1,8 @@
 channels:
   - handle: "HydraSZN"
     name: "HydraSZN"
+  - handle: "MrBeast"
+    name: "MrBeast"
 
 download_height: 1080
 
@@ -12,44 +14,27 @@ clip:
   height: 1920
   blur: 40
   burn_subtitles: true
-  subtitle_margin_v: 120
+  subtitle_margin_v: 130
   subtitle_font_size: 18
   watermark_text: "youtube.com/@theusernameistakenbutiamnot"
-  watermark_margin_v: 46
-  watermark_font_size: 11
-  aura_zoom: true
-  aura_flash: true
-  color_grade: true
-  bg_music_volume: 0.22
+  watermark_margin_v: 54
+  watermark_font_size: 12
+  bg_music_volume: 0.18
   auto_phonk_bed: true
 
 live:
   enabled: true
 
 llm:
+  # Groq primary (single compact call per video, fallback to local heuristic on 429/TPD)
   groq_model: "openai/gpt-oss-20b"
   groq_fallback_models:
     - "openai/gpt-oss-120b"
   groq_whisper_model: "whisper-large-v3"
 
-  # Use explicit small/fast free models instead of broken auto-router
-  openrouter_models:
-    - "meta-llama/llama-3.3-70b-instruct:free"
-    - "qwen/qwen-2.5-72b-instruct:free"
-    - "google/gemma-2-9b-it:free"
+  # Disabled dead 404 models
+  openrouter_models: []
   openrouter_auto: false
-
-  # Max windows to inspect per video (prevents 151-call TPD wipeout)
-  max_windows: 6
-  segments_per_window: 80
-  # Stop trying Groq after first daily-limit (TPD) hit
-  stop_on_tpd: true
-
-  generic_fallback:
-    enabled: false
-    base_url: ""
-    api_key_env: ""
-    models: []
 
 upload:
   privacy: "public"
