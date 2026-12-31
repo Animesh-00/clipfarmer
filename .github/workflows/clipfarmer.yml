@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -45,10 +47,8 @@ jobs:
             echo "$CLEAN_COOKIES" | base64 --decode -i > cookies.txt
             sed -i 's/\r$//' cookies.txt
             echo "Cookies size: $(wc -c < cookies.txt) bytes"
-            head -n 2 cookies.txt
           else
             : > cookies.txt
-            echo "No YT_COOKIES secret set"
           fi
 
       - name: Run ClipFarmer
@@ -66,5 +66,10 @@ jobs:
           git config user.name  "clipfarmer-bot"
           git config user.email "clipfarmer-bot@users.noreply.github.com"
           git add state.json
-          git diff --staged --quiet || git commit -m "chore: state update [skip ci]"
+          if git diff --cached --quiet; then
+            echo "No state changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: state update [skip ci]"
+          git pull --rebase origin main
           git push
