@@ -1,4 +1,4 @@
-import json, os, re, time, array, math, wave, subprocess, requests
+import json, os, re, time, requests
 from .config import CFG, GROQ, ORKEY
 
 OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
@@ -46,7 +46,7 @@ def _json_from(text):
         return {"clips": recovered}
     raise ValueError(f"Malformed JSON: {text[:200]}")
 
-def _chat(url, headers, model, system, user, max_tokens=600, timeout=90):
+def _chat(url, headers, model, system, user, max_tokens=512, timeout=90):
     global _GROQ_LLM_DEAD
     r = requests.post(url, headers=headers, timeout=timeout, json={
         "model": model,
@@ -78,26 +78,12 @@ def llm(system, user):
                 continue
             try:
                 print(f"[ai] Groq LLM: {model}", flush=True)
-                return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"}, model, system, user, max_tokens=600)
+                return _chat(GROQ_URL, {"Authorization": f"Bearer {GROQ}"}, model, system, user)
             except Exception as e:
                 print(f"[ai] Groq LLM failed ({model}): {e}", flush=True)
                 errors.append(f"groq/{model}: {e}")
                 if _GROQ_LLM_DEAD:
                     break
-
-    for model in CFG["llm"].get("openrouter_models", []):
-        if not ORKEY:
-            break
-        try:
-            print(f"[ai] OpenRouter: {model}", flush=True)
-            return _chat(OR_URL, {
-                "Authorization": f"Bearer {ORKEY}",
-                "HTTP-Referer": "https://github.com/",
-                "X-Title": "ClipFarmer",
-            }, model, system, user, max_tokens=600)
-        except Exception as e:
-            print(f"[ai] OpenRouter failed ({model}): {e}", flush=True)
-            errors.append(f"openrouter/{model}: {e}")
 
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
@@ -156,8 +142,8 @@ def transcribe(chunks):
     return all_segs
 
 def transcribe_local_window(video_path, start, end, work_dir):
-    """Fallback when Groq Whisper is rate-limited: transcribe just the chosen 20-40s clip locally."""
     print(f"[ai] local Whisper fallback for clip {start:.1f}s → {end:.1f}s...", flush=True)
+    import subprocess
     clip_wav = os.path.join(work_dir, "local_clip.wav")
     subprocess.run([
         "ffmpeg", "-y", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
@@ -188,8 +174,7 @@ SYSTEM = (
     "\"hook\": \"...\", \"title\": \"...\", \"summary\": \"...\"}]}. No markdown."
 )
 
-def _compact_transcript_segments(segments, max_segs=90):
-    """Pick a diverse, high-signal subset so LLM uses <2.5k tokens (never hits 8k TPM)."""
+def _compact_transcript_segments(segments, max_segs=70):
     if len(segments) <= max_segs:
         return segments
     keywords = ("wow", "crazy", "insane", "never", "best", "worst", "money", "million",
@@ -235,18 +220,15 @@ If nothing qualifies: {{"clips": []}}."""
     return good
 
 def _local_fallback_highlights(segments, source_title, min_s, max_s, n):
-    """Zero-API guaranteed fallback: score keyword/punctuation density and build clean clips."""
     print("[ai] using local heuristic highlighter...", flush=True)
     keywords = ("wow", "crazy", "insane", "never", "best", "worst", "money", "million",
                 "win", "won", "lost", "secret", "impossible", "record", "world", "first",
                 "actually", "wait", "what", "why", "how", "omg", "no way", "bro", "stop")
-
     if not segments:
         return []
 
     candidates = []
     total_dur = segments[-1]["end"] - segments[0]["start"]
-    # avoid first 10s and last 10s
     for i in range(len(segments)):
         start = segments[i]["start"]
         if start < min(10, total_dur * 0.05):
@@ -302,8 +284,8 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] picking up to {n} clips from {len(segments)} segments...", flush=True)
 
     if not _GROQ_LLM_DEAD and segments:
-        compact = _compact_transcript_segments(segments, max_segs=85)
-        print(f"[ai] sending ONE compact LLM request ({len(compact)} segments, ~2k tokens)", flush=True)
+        compact = _compact_transcript_segments(segments, max_segs=70)
+        print(f"[ai] sending ONE compact LLM request ({len(compact)} segments)", flush=True)
         try:
             cands = _pick_from_window(compact, source_title, min_s, max_s, n)
             if cands:
@@ -311,6 +293,6 @@ def pick_highlights(segments, source_title, min_s, max_s, n):
                 print(f"[ai] LLM selected {len(cands)} clip(s)", flush=True)
                 return cands[:n]
         except Exception as e:
-            print(f"[ai] LLM compact call failed ({e}) — switching immediately to local heuristic", flush=True)
+            print(f"[ai] LLM compact call failed ({e}) — switching to local heuristic", flush=True)
 
     return _local_fallback_highlights(segments, source_title, min_s, max_s, n)
