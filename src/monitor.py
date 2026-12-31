@@ -18,8 +18,10 @@ def new_videos(handle, state, backfill=False):
     feed = feedparser.parse(RSS.format(cid=cid))
     out = []
     entries = feed.entries or []
+
     if backfill and not state.get("initialized"):
         entries = entries[:1]
+
     for e in entries:
         vid = e.yt_videoid
         if vid in state["seen_videos"]:
