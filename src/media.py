@@ -1,4 +1,4 @@
-import os, glob, subprocess, time, requests, shutil
+import os, glob, subprocess, time, requests, shutil, wave, array, math
 from .config import CFG
 
 def _duration(path):
@@ -11,6 +11,17 @@ def _duration(path):
         return float(r.stdout.strip() or 0)
     except Exception:
         return 0.0
+
+def _has_audio(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+             "stream=codec_type", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return "audio" in (r.stdout or "")
+    except Exception:
+        return False
 
 def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
     proc = subprocess.Popen(
@@ -180,6 +191,55 @@ def extract_audio_chunks(video_path, out_dir):
     print(f"[media] split audio into {len(chunks)} chunks", flush=True)
     return chunks
 
+def pick_audio_window(video_path, work_dir, min_s=20, max_s=42):
+    """Find the most energetic/dynamic 20-40s window via RMS scan (no API needed)."""
+    print("[media] 🔍 scanning audio energy to pick high-energy clip window...", flush=True)
+    wav = os.path.join(work_dir, "scan.wav")
+    subprocess.run([
+        "ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "8000",
+        "-c:a", "pcm_s16le", wav
+    ], check=True, capture_output=True)
+
+    with wave.open(wav, "rb") as wf:
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        data = array.array("h")
+        data.frombytes(wf.readframes(nframes))
+
+    total_dur = len(data) / sr
+    win_s = min(max_s, max(min_s + 4, 30))
+    if total_dur <= win_s:
+        return 0.0, min(total_dur, win_s)
+
+    rms = []
+    for i in range(0, len(data), sr):
+        chunk = data[i:i + sr]
+        if not chunk:
+            break
+        energy = sum(x * x for x in chunk) / len(chunk)
+        rms.append(math.sqrt(energy))
+
+    start_min = min(12, int(total_dur * 0.1))
+    start_max = max(start_min, int(total_dur) - win_s - 12)
+    if start_max <= start_min:
+        return start_min, start_min + win_s
+
+    best_score = -1.0
+    best_start = start_min
+    for b in range(start_min, min(len(rms) - win_s, start_max) + 1):
+        seg = rms[b:b + win_s]
+        if not seg:
+            continue
+        mean = sum(seg) / len(seg)
+        var = sum((x - mean) ** 2 for x in seg) / len(seg)
+        score = mean + math.sqrt(var) * 0.6
+        if score > best_score:
+            best_score = score
+            best_start = b
+
+    print(f"[media] picked high-energy window {best_start:.1f}s → {best_start + win_s:.1f}s", flush=True)
+    return float(best_start), float(best_start + win_s)
+
 def _fmt(t):
     h, rem = divmod(t, 3600)
     m, s = divmod(rem, 60)
@@ -228,64 +288,65 @@ def make_clip(src, start, end, out_path, srt_path=None):
     dur = end - start
     print(f"[media] 🎬 Rendering AURA clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
     t0 = time.time()
-
     work_dir = os.path.dirname(out_path)
 
     if srt_path and c.get("burn_subtitles", True):
         shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
 
-    margin_v = c.get("subtitle_margin_v", 120)
+    margin_v = c.get("subtitle_margin_v", 130)
     font_size = c.get("subtitle_font_size", 18)
     wm_text = c.get("watermark_text", "")
-    wm_margin_v = c.get("watermark_margin_v", 46)
-    wm_font_size = c.get("watermark_font_size", 11)
+    wm_margin_v = c.get("watermark_margin_v", 54)
+    wm_font_size = c.get("watermark_font_size", 12)
 
-    fg_scale_w = int(W * 1.18)
+    font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    has_font = os.path.exists(font_regular)
 
-    # Build filtergraph step-by-step with explicit labels so ffmpeg never complains
+    has_audio = _has_audio(src)
+
+    # 1) Aura vertical filter:
+    # Full vertical fill (never empty bars): scale to cover 1080x1920 then crop center.
+    # Glow bloom via blurred screen blend + color grade + hook flash + bottom subtitles + bottom watermark.
     fc_parts = [
-        f"[0:v]split=3[bg0][fg0][glow0]",
-        (f"[bg0]scale={W}:{H}:force_original_aspect_ratio=increase,"
-         f"crop={W}:{H},boxblur=45:15,"
-         f"eq=brightness=-0.12:contrast=1.1:saturation=1.25,"
-         f"colorbalance=rs=-0.05:gs=-0.02:bs=0.08[bg]"),
-        (f"[glow0]scale={W}:{H}:force_original_aspect_ratio=increase,"
-         f"crop={W}:{H},boxblur=70:25,"
-         f"eq=brightness=0.05:saturation=1.6[glow]"),
-        (f"[fg0]scale={fg_scale_w}:-2:flags=lanczos,"
-         f"crop={W}:{H}:(iw-{W})/2:(ih-{H})/2,"
-         f"unsharp=5:5:1.0:3:3:0.5,"
-         f"eq=contrast=1.08:saturation=1.18:gamma=1.02[fg]"),
-        f"[bg][glow]blend=all_mode=screen:all_opacity=0.40[bg_aura]",
-        f"[bg_aura][fg]overlay=(W-w)/2:(H-h)/2[comp]",
+        f"[0:v]split=2[base][glow]",
+        (f"[base]scale={W}:{H}:force_original_aspect_ratio=increase,"
+         f"crop={W}:{H},"
+         f"eq=contrast=1.10:saturation=1.25:brightness=0.01,"
+         f"unsharp=5:5:0.8:3:3:0.4[basev]"),
+        (f"[glow]scale={W}:{H}:force_original_aspect_ratio=increase,"
+         f"crop={W}:{H},boxblur=28:10,"
+         f"eq=brightness=0.14:saturation=1.8[glowv]"),
+        f"[basev][glowv]blend=all_mode=screen:all_opacity=0.20[v1]",
     ]
 
-    # Slow zoom + subtitles + watermark chained explicitly on [comp]
-    chain = f"[comp]zoompan=z='min(zoom+0.0004,1.06)':d=1:s={W}x{H}:fps=30"
-
+    vchain = "[v1]fade=t=in:st=0:d=0.12:color=white"
     if srt_path and c.get("burn_subtitles", True):
-        chain += (
+        vchain += (
             f",subtitles=subs.srt:force_style="
             f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BackColour=&H99000000,"
-            "BorderStyle=1,Outline=2.5,Shadow=1.5,"
+            "BackColour=&H99000000,BorderStyle=1,Outline=3,Shadow=0,"
             f"Alignment=2,MarginV={margin_v}'"
         )
-
     if wm_text:
         safe_wm = wm_text.replace(":", r"\:").replace("'", "")
-        chain += (
-            f",drawtext=text='{safe_wm}':"
-            f"fontcolor=white@0.75:fontsize={wm_font_size}:"
-            "box=1:boxcolor=black@0.35:boxborderw=6:"
-            f"x=(w-text_w)/2:y=h-{wm_margin_v}"
-        )
+        if has_font:
+            vchain += (
+                f",drawtext=fontfile={font_regular}:text='{safe_wm}':"
+                f"fontcolor=white@0.78:fontsize={wm_font_size}:"
+                "shadowcolor=black@0.85:shadowx=1:shadowy=1:"
+                f"x=(w-text_w)/2:y=h-{wm_margin_v}"
+            )
+        else:
+            vchain += (
+                f",drawtext=text='{safe_wm}':"
+                f"fontcolor=white@0.78:fontsize={wm_font_size}:"
+                f"x=(w-text_w)/2:y=h-{wm_margin_v}"
+            )
+    vchain += "[outv]"
+    fc_parts.append(vchain)
 
-    chain += "[outv]"
-    fc_parts.append(chain)
-    fc = ";".join(fc_parts)
-
+    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
     bg_music = None
     for ext in [".mp3", ".m4a", ".wav"]:
         p = os.path.join(".", f"bg_music{ext}")
@@ -293,37 +354,43 @@ def make_clip(src, start, end, out_path, srt_path=None):
             bg_music = p
             break
 
-    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src]
     audio_map = "0:a?"
-
     if bg_music:
         cmd += ["-stream_loop", "-1", "-i", bg_music]
-        vol = c.get("bg_music_volume", 0.22)
-        fc += (
-            f";[0:a]volume=1.0[voice];"
-            f"[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
-            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-            f"alimiter=limit=0.95[aout]"
-        )
+        vol = c.get("bg_music_volume", 0.18)
+        if has_audio:
+            fc_parts.append(
+                f"[0:a]volume=1.0[voice];"
+                f"[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
+                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"alimiter=limit=0.95[aout]"
+            )
+        else:
+            fc_parts.append(f"[1:a]volume={vol},atrim=0:{dur:.3f},alimiter=limit=0.95[aout]")
         audio_map = "[aout]"
     elif c.get("auto_phonk_bed", True):
         bed = os.path.join(work_dir, "phonk_bed.wav")
         _make_phonk_bed(bed, dur)
         cmd += ["-i", bed]
-        vol = c.get("bg_music_volume", 0.22)
-        fc += (
-            f";[0:a]volume=1.0[voice];"
-            f"[1:a]volume={vol}[music];"
-            f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-            f"alimiter=limit=0.95[aout]"
-        )
+        vol = c.get("bg_music_volume", 0.18)
+        if has_audio:
+            fc_parts.append(
+                f"[0:a]volume=1.0[voice];"
+                f"[1:a]volume={vol}[music];"
+                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"alimiter=limit=0.95[aout]"
+            )
+        else:
+            fc_parts.append(f"[1:a]volume={vol},alimiter=limit=0.95[aout]")
         audio_map = "[aout]"
+
+    fc = ";".join(fc_parts)
 
     cmd += [
         "-t", f"{dur:.3f}",
         "-filter_complex", fc,
         "-map", "[outv]", "-map", audio_map,
-        "-c:v", "libx264", "-preset", "slow", "-crf", "17",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-profile:v", "high", "-level", "4.2",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -355,8 +422,31 @@ def make_clip(src, start, end, out_path, srt_path=None):
     stderr = proc.stderr.read()
     proc.wait()
     if proc.returncode != 0:
-        print(f"[media] ffmpeg stderr:\n{stderr[-800:]}", flush=True)
-        raise RuntimeError("ffmpeg clip rendering failed")
+        print(f"[media] ⚠️ main render failed, running guaranteed simple fallback...", flush=True)
+        print(f"[media] main stderr tail:\n{stderr[-1200:]}", flush=True)
+
+        # Guaranteed simple vertical render fallback
+        simple_vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+        if srt_path and c.get("burn_subtitles", True) and os.path.exists(os.path.join(work_dir, "subs.srt")):
+            simple_vf += (
+                f",subtitles=subs.srt:force_style="
+                f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
+                "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                f"BorderStyle=1,Outline=3,Alignment=2,MarginV={margin_v}'"
+            )
+        simple_cmd = [
+            "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", src,
+            "-t", f"{dur:.3f}",
+            "-vf", simple_vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            out_path,
+        ]
+        r2 = subprocess.run(simple_cmd, capture_output=True, text=True, cwd=work_dir)
+        if r2.returncode != 0:
+            print(f"[media] fallback stderr:\n{r2.stderr[-1200:]}", flush=True)
+            raise RuntimeError("ffmpeg clip rendering failed (both main and fallback)")
 
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
     print(f"[media] ✅ AURA clip rendered ({size_mb:.1f} MB in {time.time() - t0:.1f}s)", flush=True)
