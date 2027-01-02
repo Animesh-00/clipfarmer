@@ -183,12 +183,15 @@ def _process_video(
         }
     except Exception as exc:
         utils.error(f"{video_id}: download failed: {exc}")
-        return {
+        result: Dict[str, Any] = {
             "video_id": video_id,
             "status": "failed",
             "reason": f"download failed: {exc}",
             "clips": [],
         }
+        if isinstance(exc, downloader.BotCheckError):
+            result["bot_check"] = True
+        return result
 
     out_dir = utils.ensure_dir(settings.video_output_dir(video_id))
     download_dir = downloader.video_download_dir(video_id, settings)
@@ -368,6 +371,12 @@ def _run_pipeline(
                 "clips": [],
             }
         results.append(result)
+        if result.get("bot_check"):
+            utils.warn(
+                "stopping: YouTube refused the download with a bot check; further downloads "
+                "from this network will fail the same way"
+            )
+            break
         if min_clips > 0 and _clips_render_count(results) >= min_clips:
             break
     return results
@@ -790,6 +799,14 @@ def run(
             )
         )
         rendered = _clips_render_count(results)
+        if any(r.get("bot_check") for r in results):
+            utils.error(
+                "YouTube refused the download with its bot check ('Sign in to confirm you're "
+                "not a bot'). This is a network-level block, common on GitHub-hosted runners; "
+                "trying more candidates will fail the same way. Run ViralClipBot on your own "
+                "computer or a self-hosted GitHub runner. Not bypassing the check."
+            )
+            break
         if rendered >= min_clips_target:
             break
         if requested >= max_candidates:
