@@ -37,7 +37,7 @@ brand:
 clip:
   min_duration: 18
   max_duration: 58
-  max_clips_per_video: 2
+  max_clips_per_video: 8
   width: 1080
   height: 1920
   burn_subtitles: true

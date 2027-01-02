@@ -101,6 +101,51 @@ class AiTests(unittest.TestCase):
         self.assertEqual(calls[-1][0], ai.OR_URL)
         self.assertEqual(calls[-1][1]["Authorization"], "Bearer or-key")
 
+    def test_groq_reasoning_model_retries_empty_content(self):
+        payloads = []
+        responses = [
+            FakeResp(200, {"choices": [{"message": {"content": ""}}]}),
+            FakeResp(200, {"choices": [{"message": {"content": '{"clips": []}'}}]}),
+        ]
+
+        def fake_post(url, headers=None, timeout=None, json=None):
+            payloads.append(json)
+            return responses[len(payloads) - 1]
+
+        with mock.patch.object(ai.requests, "post", side_effect=fake_post):
+            out = ai._chat(ai.GROQ_URL, {"Authorization": "Bearer k"},
+                           "openai/gpt-oss-20b", "sys", "user")
+        self.assertEqual(out, '{"clips": []}')
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0]["reasoning_effort"], "low")
+        self.assertGreater(payloads[1]["max_tokens"], payloads[0]["max_tokens"])
+
+    def test_compact_sampling_covers_whole_video(self):
+        segs = [{"start": i * 3.0, "end": i * 3.0 + 2.8, "text": f"plain line {i}"}
+                for i in range(3000)]
+        segs[5]["text"] = "this is insane!"
+        segs[2990]["text"] = "no way this is crazy!"
+        compact = ai._compact_transcript_segments(segs, max_segs=70)
+        self.assertEqual(len(compact), 70)
+        self.assertIn("insane", compact[0]["text"])
+        self.assertIn("crazy", compact[-1]["text"])
+        starts = [s["start"] for s in compact]
+        self.assertEqual(starts, sorted(starts))
+
+    def test_pick_highlights_tops_up_to_requested_count(self):
+        segs = [{"start": i * 3.0, "end": i * 3.0 + 2.8, "text": f"this is insane moment {i}!"}
+                for i in range(80)]
+        llm_reply = json.dumps({"clips": [
+            {"start": segs[10]["start"], "end": segs[10]["start"] + 20,
+             "score": 9, "title": "one", "hook": "one", "summary": "one"}]})
+        with mock.patch.object(ai, "llm", return_value=llm_reply):
+            clips = ai.pick_highlights(segs, "Test video", 18, 58, 5)
+        self.assertGreater(len(clips), 1)
+        self.assertLessEqual(len(clips), 5)
+        for i, a in enumerate(clips):
+            for b in clips[i + 1:]:
+                self.assertFalse(a["start"] < b["end"] - 5 and a["end"] > b["start"] + 5)
+
     def test_transcribe_retries_rate_limit_then_succeeds(self):
         responses = [
             FakeResp(429, text="rate limit, retry later"),

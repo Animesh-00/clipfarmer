@@ -3,3 +3,4 @@ requests
 PyYAML
 faster-whisper
 ytagent-cli
+opencv-python-headless

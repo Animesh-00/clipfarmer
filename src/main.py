@@ -41,9 +41,9 @@ def process_video(video, state, budget):
             segs = []
 
         if segs:
+            want = min(int(c.get("max_clips_per_video", 6)), budget)
             clips = ai.pick_highlights(
-                segs, video["title"], min_s, max_s,
-                min(c["max_clips_per_video"], budget)
+                segs, video["title"], min_s, max_s, want
             ) or []
         else:
             w_start, w_end = media.pick_audio_window(src, work, min_s, max_s)
