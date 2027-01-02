@@ -1,7 +1,7 @@
 """Tests for the `run` command's keep-trying loop (no network, no downloads)."""
 from typer.testing import CliRunner
 
-from viralclipbot import cli, discovery
+from viralclipbot import cli, discovery, downloader, rights
 
 runner = CliRunner()
 
@@ -170,3 +170,44 @@ def test_run_expansion_stops_when_no_new_candidates(tmp_path, monkeypatch):
     assert result.exit_code == 1
     assert discover_calls == [2, 7]  # one expansion, then no new ids -> stop
     assert processed == ["v1", "v2"]
+
+
+def test_run_stops_immediately_on_youtube_bot_check(tmp_path, monkeypatch):
+    discover_calls = []
+    downloads = []
+
+    def fake_discover(query, client, settings, **kwargs):
+        discover_calls.append(kwargs["max_videos"])
+        return [make_candidate(f"v{i}") for i in range(1, 6)], []
+
+    def fake_check(video, settings, user_confirmed=False):
+        return rights.RightsDecision(
+            allowed=True, reason="Allowed: Creative Commons license", basis="creative_commons"
+        )
+
+    def fake_download(video, settings, **kwargs):
+        downloads.append(video["video_id"])
+        raise downloader.BotCheckError("yt-dlp was refused by YouTube's bot check")
+
+    monkeypatch.setattr(cli.discovery, "discover_videos", fake_discover)
+    monkeypatch.setattr(cli.rights, "check_rights", fake_check)
+    monkeypatch.setattr(cli.downloader, "download_video", fake_download)
+
+    result = invoke_run(
+        tmp_path,
+        monkeypatch,
+        [
+            "--max-videos",
+            "5",
+            "--max-candidates",
+            "25",
+            "--candidates-output",
+            str(tmp_path / "candidates.json"),
+        ],
+    )
+
+    # The first bot check ends the run: no further downloads, no search expansion.
+    assert result.exit_code == 1
+    assert discover_calls == [5]
+    assert downloads == ["v1"]
+    assert "bot check" in result.output.lower()
