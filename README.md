@@ -119,6 +119,29 @@ Ways to get downloads through, roughly best first:
 When every attempt fails the video is skipped for that run and retried next time;
 `state.json` does not mark it as seen.
 
+## Edit style & branding
+
+Every clip is rendered to look like a Shorts/Reels edit, configured under
+`brand:` and `clip:` in `config.yaml`:
+
+- **Viral captions** — the transcript is split into 1–3 uppercase words per cue
+  with a pop-in animation and the key word highlighted yellow (ASS subtitles via
+  ffmpeg's `ass` filter). Tune with `clip.caption_font_size`,
+  `clip.caption_highlight` and `clip.caption_margin_v`.
+- **Motion & grade** — subtle zoom/drift (`clip.zoom_effect`), punchier colour,
+  sharpening, vignette (`clip.vignette`) and light film grain (`clip.film_grain`).
+- **Tweet-style caption card** — a random line from `clip.tweet_captions` appears
+  at the top in a white X/Twitter-style post card showing your brand name
+  (`brand.name`) and handle (`brand.handle`), with your logo as the avatar.
+  Disable with `clip.tweet_card: false`.
+- **Logo watermark** — put your logo (PNG, transparent background works best) at
+  `assets/logo.png` or change `brand.logo`. It is shown both as the card avatar
+  and as a watermark near the bottom of the clip. If the file is missing, the
+  render falls back to a blue initial badge and the `clip.watermark_text` line.
+
+Remember to commit `assets/logo.png` to the repo so the GitHub Actions workflow
+can use it.
+
 ## Tests
 
 The test suite mocks YouTube/Groq/upload and uses real `ffmpeg` to verify the
