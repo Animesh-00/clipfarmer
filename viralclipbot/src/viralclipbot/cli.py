@@ -323,6 +323,13 @@ def _process_video(
     }
 
 
+def _clips_render_count(results: List[Dict[str, Any]]) -> int:
+    return sum(
+        len([c for c in (r.get("clips") or []) if isinstance(c, dict) and c.get("video")])
+        for r in results
+    )
+
+
 def _run_pipeline(
     candidates: List[discovery.Candidate],
     settings: Settings,
@@ -333,6 +340,7 @@ def _run_pipeline(
     allow_overlaps: bool,
     use_llm: bool,
     burn_captions: bool = True,
+    min_clips: int = 0,
 ) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     for candidate in candidates:
@@ -360,6 +368,8 @@ def _run_pipeline(
                 "clips": [],
             }
         results.append(result)
+        if min_clips > 0 and _clips_render_count(results) >= min_clips:
+            break
     return results
 
 
@@ -384,6 +394,11 @@ def discover(
         "--license",
         help="Only return videos with this license: creativeCommon (auto default), any, or youtube.",
     ),
+    duration_filter: Optional[str] = typer.Option(
+        None,
+        "--video-duration",
+        help="Only return videos of this length: medium (4-20 min, auto default), short, long, or any.",
+    ),
     output: Path = typer.Option(Path("candidates.json"), "--output", "-o", help="Where to write candidates JSON."),
     json_only: bool = typer.Option(False, "--json", help="Print the full candidates JSON to stdout."),
 ) -> None:
@@ -399,6 +414,13 @@ def discover(
         _fail("--max-duration must be >= --min-duration")
     try:
         resolved_license = discovery.resolve_license_filter(settings, explicit=license_filter)
+        resolved_duration = discovery.resolve_duration_filter(
+            settings,
+            explicit=duration_filter,
+            min_duration=min_duration,
+            max_duration=max_dur,
+            include_shorts=bool(include_shorts or settings.include_shorts),
+        )
     except ConfigError as exc:
         _fail(str(exc))
 
@@ -416,6 +438,7 @@ def discover(
             order=order,
             include_shorts=bool(include_shorts or settings.include_shorts),
             license_filter=resolved_license,
+            duration_filter=resolved_duration,
             now=now,
         )
     except MissingApiKeyError as exc:
@@ -439,6 +462,7 @@ def discover(
             "order": order,
             "include_shorts": bool(include_shorts or settings.include_shorts),
             "license_filter": resolved_license,
+            "video_duration": resolved_duration,
         },
         generated_at=now,
     )
@@ -632,6 +656,11 @@ def run(
         "--license",
         help="Only return videos with this license: creativeCommon (auto default), any, or youtube.",
     ),
+    duration_filter: Optional[str] = typer.Option(
+        None,
+        "--video-duration",
+        help="Only return videos of this length: medium (4-20 min, auto default), short, long, or any.",
+    ),
     i_have_rights: bool = typer.Option(
         False, "--i-have-rights", help="Confirm you own or have permission to use every discovered candidate."
     ),
@@ -643,6 +672,18 @@ def run(
     no_captions: bool = typer.Option(False, "--no-captions", help="Do not burn captions into clips."),
     candidates_output: Path = typer.Option(
         Path("candidates.json"), "--candidates-output", help="Where to save the discovery results."
+    ),
+    min_clips: int = typer.Option(
+        1,
+        "--min-clips",
+        min=0,
+        help="Keep trying more candidates until at least this many clips are rendered (0 = only the first batch).",
+    ),
+    max_candidates: int = typer.Option(
+        25,
+        "--max-candidates",
+        min=1,
+        help="Upper limit of candidates to try while expanding the search to reach --min-clips.",
     ),
 ) -> None:
     """Discover candidates, apply the rights gate, and clip permitted videos."""
@@ -656,70 +697,112 @@ def run(
     max_dur = float(max_duration) if max_duration is not None else float(settings.max_source_duration_sec)
     if max_dur < min_duration:
         _fail("--max-duration must be >= --min-duration")
+    include_shorts_value = bool(include_shorts or settings.include_shorts)
     try:
         resolved_license = discovery.resolve_license_filter(
             settings, explicit=license_filter, user_confirmed=bool(i_have_rights)
+        )
+        resolved_duration = discovery.resolve_duration_filter(
+            settings,
+            explicit=duration_filter,
+            min_duration=min_duration,
+            max_duration=max_dur,
+            include_shorts=include_shorts_value,
         )
     except ConfigError as exc:
         _fail(str(exc))
 
     client = YouTubeClient.from_settings(settings)
     now = utils.utcnow()
-    try:
-        candidates, skipped = discovery.discover_videos(
+    min_clips_target = max(0, int(min_clips))
+    max_candidates = max(int(max_candidates), int(max_videos))
+    requested = int(max_videos)
+    processed: set[str] = set()
+    results: List[Dict[str, Any]] = []
+    first_round = True
+    while True:
+        try:
+            candidates, skipped = discovery.discover_videos(
+                query,
+                client,
+                settings,
+                max_videos=requested,
+                published_after=published_value,
+                min_duration=min_duration,
+                max_duration=max_dur,
+                order=order,
+                include_shorts=include_shorts_value,
+                license_filter=resolved_license,
+                duration_filter=resolved_duration,
+                now=now,
+            )
+        except (MissingApiKeyError, QuotaExceededError, YouTubeError, ValueError) as exc:
+            if not first_round:
+                utils.warn(f"could not fetch more candidates: {exc}")
+                break
+            _fail(str(exc))
+
+        payload = discovery.discovery_payload(
             query,
-            client,
-            settings,
-            max_videos=max_videos,
-            published_after=published_value,
-            min_duration=min_duration,
-            max_duration=max_dur,
-            order=order,
-            include_shorts=bool(include_shorts or settings.include_shorts),
-            license_filter=resolved_license,
-            now=now,
+            candidates,
+            skipped,
+            params={
+                "max_videos": requested,
+                "published_after": published_value,
+                "min_duration": min_duration,
+                "max_duration": max_dur,
+                "order": order,
+                "include_shorts": include_shorts_value,
+                "license_filter": resolved_license,
+                "video_duration": resolved_duration,
+            },
+            generated_at=now,
         )
-    except (MissingApiKeyError, QuotaExceededError, YouTubeError) as exc:
-        _fail(str(exc))
-    except ValueError as exc:
-        _fail(str(exc))
+        try:
+            saved = discovery.save_candidates_file(candidates_output, payload)
+            console.print(f"Saved {len(candidates)} candidate(s) to {escape(str(saved))}")
+        except OSError as exc:
+            utils.warn(f"could not write {candidates_output}: {exc}")
 
-    payload = discovery.discovery_payload(
-        query,
-        candidates,
-        skipped,
-        params={
-            "max_videos": max_videos,
-            "published_after": published_value,
-            "min_duration": min_duration,
-            "max_duration": max_dur,
-            "order": order,
-            "include_shorts": bool(include_shorts or settings.include_shorts),
-            "license_filter": resolved_license,
-        },
-        generated_at=now,
-    )
-    try:
-        saved = discovery.save_candidates_file(candidates_output, payload)
-        console.print(f"Saved {len(candidates)} candidate(s) to {escape(str(saved))}")
-    except OSError as exc:
-        utils.warn(f"could not write {candidates_output}: {exc}")
+        if first_round:
+            _print_candidates_table(candidates)
 
-    _print_candidates_table(candidates)
-    if not candidates:
-        console.print("No candidates passed the filters; nothing to clip.")
-        return
+        batch = [c for c in candidates if c.video_id not in processed]
+        if not batch:
+            if first_round:
+                console.print("No candidates passed the filters; nothing to clip.")
+            break
+        first_round = False
+        processed.update(c.video_id for c in batch)
 
-    results = _run_pipeline(
-        candidates,
-        settings,
-        clips_per_video=clips_per_video,
-        platform=platform,
-        user_confirmed=bool(i_have_rights),
-        allow_overlaps=bool(allow_overlaps),
-        use_llm=not no_llm,
-        burn_captions=not no_captions,
-    )
+        remaining = max(0, min_clips_target - _clips_render_count(results))
+        results.extend(
+            _run_pipeline(
+                batch,
+                settings,
+                clips_per_video=clips_per_video,
+                platform=platform,
+                user_confirmed=bool(i_have_rights),
+                allow_overlaps=bool(allow_overlaps),
+                use_llm=not no_llm,
+                burn_captions=not no_captions,
+                min_clips=remaining,
+            )
+        )
+        rendered = _clips_render_count(results)
+        if rendered >= min_clips_target:
+            break
+        if requested >= max_candidates:
+            break
+        next_requested = min(max_candidates, max(requested * 2, requested + 5))
+        if next_requested <= requested:
+            break
+        utils.info(
+            f"no clips yet ({rendered}/{min_clips_target} rendered); expanding search "
+            f"from {requested} to {next_requested} candidates"
+        )
+        requested = next_requested
+
     _print_results(results)
     totals = _print_run_totals(results)
     if totals["clips"] == 0 and totals["failed"] > 0:
