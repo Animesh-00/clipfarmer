@@ -20,7 +20,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import __version__, clipper, discovery, downloader, rights, scorer, transcriber, utils
+from . import __version__, clipper, discovery, downloader, freevideo, rights, scorer, transcriber, utils
 from . import manifest as manifest_mod
 from .config import ConfigError, Settings, parse_channel_ids
 from .youtube_client import MissingApiKeyError, QuotaExceededError, YouTubeClient, YouTubeError
@@ -169,9 +169,14 @@ def _process_video(
             "clips": [],
         }
 
+    is_free_source = str(video.get("source") or "").strip().lower() in freevideo.FREE_SOURCES
+
     # Download (re-checks rights internally and logs "Skipped: no download permission")
     try:
-        source = downloader.download_video(video, settings, user_confirmed=user_confirmed)
+        if is_free_source:
+            source = freevideo.download_free_video(video, settings)
+        else:
+            source = downloader.download_video(video, settings, user_confirmed=user_confirmed)
     except rights.RightsError as exc:
         utils.warn(f"{video_id}: {exc.decision.reason}")
         return {
@@ -208,6 +213,7 @@ def _process_video(
             media_path=source,
             work_dir=download_dir,
             video_duration=source_duration or None,
+            use_transcript_api=not is_free_source,
         )
     except transcriber.TranscriptionError as exc:
         if manual_clip is None:
@@ -643,6 +649,97 @@ def clip(
 
 
 # ---------------------------------------------------------------------------
+# run helpers: free-licensed fallback (Archive.org / Wikimedia Commons)
+# ---------------------------------------------------------------------------
+def _print_free_candidates_table(candidates: List[freevideo.FreeCandidate], limit: int = 25) -> None:
+    if not candidates:
+        console.print("No free-licensed candidates found.")
+        return
+    table = Table(title="Free-licensed candidates (Archive.org / Wikimedia Commons)")
+    table.add_column("#", justify="right")
+    table.add_column("Video ID")
+    table.add_column("Source")
+    table.add_column("License")
+    table.add_column("Dur", justify="right")
+    table.add_column("Title", overflow="fold")
+    for i, c in enumerate(candidates[:limit], start=1):
+        minutes = int(c.duration_sec // 60)
+        seconds = int(c.duration_sec % 60)
+        table.add_row(
+            str(i),
+            escape(c.video_id),
+            escape(c.source),
+            escape(c.license_family),
+            f"{minutes}:{seconds:02d}",
+            escape(c.title[:70]),
+        )
+    console.print(table)
+
+
+def _run_free_fallback(
+    query: str,
+    settings: Settings,
+    *,
+    clips_per_video: int,
+    platform: str,
+    allow_overlaps: bool,
+    use_llm: bool,
+    burn_captions: bool,
+    min_clips: int,
+    max_candidates: int,
+    min_duration: float,
+    max_duration: float,
+    candidates_output: Path,
+) -> List[Dict[str, Any]]:
+    try:
+        candidates, skipped = freevideo.search_free_videos(
+            query,
+            max_results=max_candidates,
+            min_duration=min_duration,
+            max_duration=max_duration,
+        )
+    except Exception as exc:
+        utils.error(f"free-licensed video search failed: {exc}")
+        return []
+    utils.info(
+        f"free-licensed search for {query!r}: {len(candidates)} candidate(s), {len(skipped)} skipped"
+    )
+    if not candidates:
+        utils.warn("no free-licensed videos matched this query; nothing to clip")
+        return []
+    payload = {
+        "query": query,
+        "source": "free (Archive.org + Wikimedia Commons)",
+        "params": {
+            "max_videos": max_candidates,
+            "min_duration": min_duration,
+            "max_duration": max_duration,
+        },
+        "candidates": [c.to_dict() for c in candidates],
+        "skipped": skipped,
+    }
+    try:
+        out_path = Path(candidates_output)
+        free_path = out_path.with_name(out_path.stem + "_free.json")
+        utils.write_json(free_path, payload)
+        console.print(f"Saved {len(candidates)} free-licensed candidate(s) to {escape(str(free_path))}")
+    except OSError as exc:
+        utils.warn(f"could not write free candidates file: {exc}")
+    _print_free_candidates_table(candidates)
+    return _run_pipeline(
+        candidates,
+        settings,
+        clips_per_video=clips_per_video,
+        platform=platform,
+        user_confirmed=False,
+        allow_overlaps=allow_overlaps,
+        use_llm=use_llm,
+        burn_captions=burn_captions,
+        min_clips=min_clips,
+    )
+
+
+# ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
 @app.command()
@@ -694,10 +791,21 @@ def run(
         min=1,
         help="Upper limit of candidates to try while expanding the search to reach --min-clips.",
     ),
+    source_mode: str = typer.Option(
+        "auto",
+        "--source",
+        help=(
+            "Video source: auto (YouTube first; if YouTube bot-checks this runner, fall back to "
+            "free-licensed videos on Archive.org / Wikimedia Commons), youtube, or free."
+        ),
+    ),
 ) -> None:
     """Discover candidates, apply the rights gate, and clip permitted videos."""
     settings = _load_settings(allowed_channels)
     platform = _validated_platform(platform)
+    source_mode = str(source_mode or "auto").strip().lower()
+    if source_mode not in {"auto", "youtube", "free"}:
+        _fail("--source must be one of: auto, youtube, free")
     if order not in {"viewCount", "relevance", "date", "rating"}:
         _fail("--order must be one of: viewCount, relevance, date, rating")
     published_value: Optional[str] = None
@@ -721,7 +829,7 @@ def run(
     except ConfigError as exc:
         _fail(str(exc))
 
-    client = YouTubeClient.from_settings(settings)
+    client = YouTubeClient.from_settings(settings) if source_mode != "free" else None
     now = utils.utcnow()
     min_clips_target = max(0, int(min_clips))
     max_candidates = max(int(max_candidates), int(max_videos))
@@ -729,7 +837,8 @@ def run(
     processed: set[str] = set()
     results: List[Dict[str, Any]] = []
     first_round = True
-    while True:
+    bot_blocked = False
+    while source_mode != "free":
         try:
             candidates, skipped = discovery.discover_videos(
                 query,
@@ -800,12 +909,20 @@ def run(
         )
         rendered = _clips_render_count(results)
         if any(r.get("bot_check") for r in results):
-            utils.error(
-                "YouTube refused the download with its bot check ('Sign in to confirm you're "
-                "not a bot'). This is a network-level block, common on GitHub-hosted runners; "
-                "trying more candidates will fail the same way. Run ViralClipBot on your own "
-                "computer or a self-hosted GitHub runner. Not bypassing the check."
-            )
+            bot_blocked = True
+            if source_mode == "auto":
+                utils.warn(
+                    "YouTube refused the download with its bot check (common on GitHub-hosted "
+                    "runners). Not bypassing the check — switching to free-licensed videos on "
+                    "Archive.org / Wikimedia Commons."
+                )
+            else:
+                utils.error(
+                    "YouTube refused the download with its bot check ('Sign in to confirm you're "
+                    "not a bot'). This is a network-level block, common on GitHub-hosted runners; "
+                    "run with --source auto or --source free to use Archive.org / Wikimedia "
+                    "Commons instead. Not bypassing the check."
+                )
             break
         if rendered >= min_clips_target:
             break
@@ -819,6 +936,29 @@ def run(
             f"from {requested} to {next_requested} candidates"
         )
         requested = next_requested
+
+    if source_mode == "free" or (bot_blocked and source_mode == "auto"):
+        rendered = _clips_render_count(results)
+        remaining = max(0, min_clips_target - rendered) if min_clips_target > 0 else 0
+        if min_clips_target == 0 or remaining > 0:
+            if source_mode == "free":
+                utils.info("using free-licensed sources (Archive.org / Wikimedia Commons)")
+            results.extend(
+                _run_free_fallback(
+                    query,
+                    settings,
+                    clips_per_video=clips_per_video,
+                    platform=platform,
+                    allow_overlaps=bool(allow_overlaps),
+                    use_llm=not no_llm,
+                    burn_captions=not no_captions,
+                    min_clips=remaining,
+                    max_candidates=max_candidates,
+                    min_duration=min_duration,
+                    max_duration=max_dur,
+                    candidates_output=candidates_output,
+                )
+            )
 
     _print_results(results)
     totals = _print_run_totals(results)
