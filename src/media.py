@@ -1,5 +1,6 @@
 import os, glob, subprocess, time, requests, shutil, wave, array, math
 from .config import CFG
+from . import thirdparty
 
 def _duration(path):
     try:
@@ -108,14 +109,19 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
 
     return proc.returncode, "\n".join(tail), time.time() - start
 
-def _ytagent_download(url, out_dir):
-    print("[media] ⚠️ yt-dlp blocked by bot check — switching to ytagent fallback...", flush=True)
+def _ytagent_download(url, out_dir, method=None):
+    if method:
+        print(f"[media] third-party: trying ytagent method={method}...", flush=True)
+    else:
+        print("[media] ⚠️ yt-dlp blocked by bot check — switching to ytagent fallback...", flush=True)
     cmd = ["ytagent", "download", url, "--out-dir", out_dir]
+    if method:
+        cmd += ["--method", method, "--timeout", "600"]
     proxy = _proxy()
     if proxy:
         cmd += ["--proxy", proxy]
     try:
-        code, tail, elapsed = _run_streaming(cmd, timeout=1800, label="ytagent")
+        code, tail, elapsed = _run_streaming(cmd, timeout=1800, label=f"ytagent:{method}" if method else "ytagent")
     except Exception as e:
         raise RuntimeError(f"ytagent invocation failed: {e}")
 
@@ -123,19 +129,103 @@ def _ytagent_download(url, out_dir):
         raise RuntimeError(f"ytagent failed: {tail[-500:]}")
 
     mp4_candidates = glob.glob(os.path.join(out_dir, "*.mp4"))
+    mp4_candidates = [p for p in mp4_candidates if os.path.basename(p) != "source.mp4"] or mp4_candidates
     if not mp4_candidates:
         raise RuntimeError("ytagent finished but no .mp4 was created")
 
     dest = os.path.join(out_dir, "source.mp4")
     if os.path.abspath(mp4_candidates[0]) != os.path.abspath(dest):
         shutil.copyfile(mp4_candidates[0], dest)
+        for p in mp4_candidates:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
     size_mb = os.path.getsize(dest) / (1024 * 1024)
-    print(f"[media] ✅ ytagent fallback ready ({size_mb:.1f} MB)", flush=True)
+    print(f"[media] ✅ ytagent{' (' + method + ')' if method else ' fallback'} ready ({size_mb:.1f} MB)", flush=True)
     return dest
+
+
+def _thirdparty_settings():
+    dl = CFG.get("download") or {}
+    env_inst = os.environ.get("PIPED_INSTANCES", "").strip()
+    instances = (
+        [s.strip() for s in env_inst.split(",") if s.strip()]
+        if env_inst
+        else list(dl.get("piped_instances") or [])
+    )
+    return {
+        "instances": instances,
+        "cobalt_url": (os.environ.get("COBALT_API_URL") or dl.get("cobalt_api_url") or "").strip(),
+        "cobalt_key": (os.environ.get("COBALT_API_KEY") or dl.get("cobalt_api_key") or "").strip(),
+    }
+
+
+def _thirdparty_download(url, out_dir):
+    """Try every third-party source in turn; return path to source.mp4."""
+    s = _thirdparty_settings()
+    height = CFG.get("download_height", 1080)
+    errors = []
+    if s["cobalt_url"]:
+        try:
+            return thirdparty.download_cobalt(url, out_dir, s["cobalt_url"], s["cobalt_key"])
+        except Exception as e:
+            errors.append(f"cobalt: {str(e)[:160]}")
+            print(f"[media] ✖ Cobalt failed: {str(e)[:160]}", flush=True)
+    if shutil.which("ytagent"):
+        try:
+            return _ytagent_download(url, out_dir, method="cobalt_community")
+        except Exception as e:
+            errors.append(f"cobalt_community: {str(e)[:160]}")
+            print(f"[media] ✖ ytagent cobalt_community failed: {str(e)[:160]}", flush=True)
+    else:
+        print("[media] ⚠️ ytagent not on PATH — skipping cobalt_community source", flush=True)
+    if s["instances"]:
+        try:
+            return thirdparty.download_piped(url, out_dir, s["instances"],
+                                             max_height=height, proxy=_proxy())
+        except Exception as e:
+            errors.append(f"piped: {str(e)[:160]}")
+            print(f"[media] ✖ Piped failed: {str(e)[:160]}", flush=True)
+    raise RuntimeError("; ".join(errors) or "no third-party sources configured")
+
+
+def _finish_source(out_dir):
+    mp4 = os.path.join(out_dir, "source.mp4")
+    if not os.path.exists(mp4):
+        candidates = glob.glob(os.path.join(out_dir, "source.*"))
+        if not candidates:
+            raise RuntimeError("download finished but no source.* file was created")
+        mp4 = candidates[0]
+    size_mb = os.path.getsize(mp4) / (1024 * 1024)
+    print(f"[media] ✅ source ready ({size_mb:.1f} MB)", flush=True)
+    return mp4
+
 
 def download_video(url, out_dir):
     os.makedirs(out_dir, exist_ok=True)
+    dl = CFG.get("download") or {}
+    thirdparty_first = dl.get("thirdparty_first", True)
+    if "thirdparty_first" in os.environ:
+        thirdparty_first = os.environ["thirdparty_first"].strip().lower() not in ("0", "false", "no")
+
+    if thirdparty_first:
+        try:
+            print("[media] ▶ third-party download sources first (no YouTube sign-in needed)", flush=True)
+            return _finish_source_after_thirdparty(url, out_dir)
+        except Exception as e:
+            print(f"[media] ⚠️ all third-party sources failed ({str(e)[:200]}) — trying yt-dlp", flush=True)
+
+    return _ytdlp_download(url, out_dir, allow_thirdparty_fallback=not thirdparty_first)
+
+
+def _finish_source_after_thirdparty(url, out_dir):
+    _thirdparty_download(url, out_dir)
+    return _finish_source(out_dir)
+
+
+def _ytdlp_download(url, out_dir, allow_thirdparty_fallback=False):
     tpl = os.path.join(out_dir, "source.%(ext)s")
 
     height = CFG.get("download_height", 1080)
@@ -196,18 +286,29 @@ def download_video(url, out_dir):
         last_err = tail[-500:]
         print(f"[media] ✖ client={client} failed: {last_err[:200]}", flush=True)
     else:
-        return _ytagent_download(url, out_dir)
+        return _fallback_after_ytdlp(url, out_dir, allow_thirdparty_fallback)
 
     mp4 = os.path.join(out_dir, "source.mp4")
     if not os.path.exists(mp4):
         candidates = glob.glob(os.path.join(out_dir, "source.*"))
         if not candidates:
-            return _ytagent_download(url, out_dir)
+            return _fallback_after_ytdlp(url, out_dir, allow_thirdparty_fallback)
         mp4 = candidates[0]
 
     size_mb = os.path.getsize(mp4) / (1024 * 1024)
     print(f"[media] ✅ source ready ({size_mb:.1f} MB)", flush=True)
     return mp4
+
+
+def _fallback_after_ytdlp(url, out_dir, allow_thirdparty_fallback=False):
+    if allow_thirdparty_fallback:
+        try:
+            print("[media] ▶ yt-dlp failed — trying third-party download sources", flush=True)
+            _thirdparty_download(url, out_dir)
+            return _finish_source(out_dir)
+        except Exception as e:
+            print(f"[media] ⚠️ third-party sources failed too ({str(e)[:200]})", flush=True)
+    return _ytagent_download(url, out_dir)
 
 def extract_audio_chunks(video_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
