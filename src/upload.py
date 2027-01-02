@@ -35,11 +35,20 @@ def upload(path, title, description, privacy="public", category_id="24"):
         },
         timeout=120,
     )
-    if init.status_code == 403 and "quotaExceeded" in init.text.lower():
-        raise RuntimeError("quotaExceeded: YouTube daily upload quota hit")
-    init.raise_for_status()
+    if not init.ok:
+        body = (init.text or "").lower()
+        if "quotaexceeded" in body:
+            raise RuntimeError("quotaExceeded: YouTube daily upload quota hit")
+        if "uploadlimitexceeded" in body or "dailylimitexceeded" in body:
+            raise RuntimeError("uploadLimitExceeded: YouTube daily upload limit hit")
+        init.raise_for_status()
     url = init.headers["Location"]
     with open(path, "rb") as f:
-        r = requests.put(url, headers={"Content-Type": "video/mp4"}, data=f, timeout=1800)
+        r = requests.put(
+            url,
+            headers={"Content-Type": "video/mp4", "Content-Length": str(size)},
+            data=f,
+            timeout=1800,
+        )
     r.raise_for_status()
     return r.json()["id"]
