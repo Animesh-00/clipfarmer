@@ -23,6 +23,29 @@ def _has_audio(path):
     except Exception:
         return False
 
+def _proxy():
+    return (os.environ.get("YT_PROXY") or CFG.get("proxy") or "").strip()
+
+def _cookies_file():
+    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+        return "cookies.txt"
+    return None
+
+def _cookies_report(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+    except Exception as e:
+        return f"unreadable: {e}"
+    rows = [l for l in raw.splitlines() if l.strip() and not l.startswith("#")]
+    names = set()
+    for l in rows:
+        parts = l.split("\t")
+        if len(parts) >= 7:
+            names.add(parts[5])
+    auth = [n for n in ("__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID", "LOGIN_INFO") if n in names]
+    return f"{len(rows)} cookies; auth: {', '.join(auth) if auth else 'NONE'}"
+
 def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -71,6 +94,8 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
             print(f"[media] 🔄 {line}", flush=True)
         elif line.startswith("ERROR"):
             print(f"[media] ❌ {line[:200]}", flush=True)
+        elif line.startswith("WARNING"):
+            print(f"[media] ⚠️ {line[:200]}", flush=True)
 
     while proc.poll() is None:
         time.sleep(2)
@@ -86,6 +111,9 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
 def _ytagent_download(url, out_dir):
     print("[media] ⚠️ yt-dlp blocked by bot check — switching to ytagent fallback...", flush=True)
     cmd = ["ytagent", "download", url, "--out-dir", out_dir]
+    proxy = _proxy()
+    if proxy:
+        cmd += ["--proxy", proxy]
     try:
         code, tail, elapsed = _run_streaming(cmd, timeout=1800, label="ytagent")
     except Exception as e:
@@ -131,8 +159,24 @@ def download_video(url, out_dir):
         "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
         "-o", tpl,
     ]
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
-        base += ["--cookies", "cookies.txt"]
+    cookie_file = _cookies_file()
+    if cookie_file:
+        print(f"[media] cookies: {cookie_file} ({_cookies_report(cookie_file)})", flush=True)
+        base += ["--cookies", cookie_file]
+    else:
+        print("[media] ⚠️ no cookies.txt — datacenter IPs usually fail YouTube's bot check without account cookies (YT_COOKIES secret)", flush=True)
+
+    proxy = _proxy()
+    if proxy:
+        print("[media] using proxy from YT_PROXY", flush=True)
+        base += ["--proxy", proxy]
+
+    try:
+        requests.get("http://127.0.0.1:4416/ping", timeout=2).raise_for_status()
+    except Exception as e:
+        print(f"[media] ⚠️ POT provider unreachable at 127.0.0.1:4416 ({e})", flush=True)
+    else:
+        print("[media] POT provider reachable at 127.0.0.1:4416", flush=True)
 
     last_err = ""
     for client in ["web", "android_vr", "ios", "tv"]:

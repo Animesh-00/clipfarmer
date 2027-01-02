@@ -9,6 +9,9 @@ POT_URL = "http://127.0.0.1:4416"
 
 def _ytdlp_common():
     args = ["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_URL}"]
+    proxy = (os.environ.get("YT_PROXY") or "").strip()
+    if proxy:
+        args += ["--proxy", proxy]
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
         args += ["--cookies", "cookies.txt"]
     return args
