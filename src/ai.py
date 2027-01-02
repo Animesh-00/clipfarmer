@@ -46,26 +46,36 @@ def _json_from(text):
         return {"clips": recovered}
     raise ValueError(f"Malformed JSON: {text[:200]}")
 
-def _chat(url, headers, model, system, user, max_tokens=512, timeout=90):
+def _chat(url, headers, model, system, user, max_tokens=2048, timeout=90):
     global _GROQ_LLM_DEAD
-    r = requests.post(url, headers=headers, timeout=timeout, json={
-        "model": model,
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    })
-    if not r.ok:
-        txt = r.text or ""
-        if url == GROQ_URL and r.status_code == 429 and ("tokens per day" in txt.lower() or "tpd" in txt.lower()):
-            _GROQ_LLM_DEAD = True
-        raise RuntimeError(f"{r.status_code}: {txt[:260]}")
-    content = _safe_content(r.json())
-    if not content:
-        raise RuntimeError("Empty response content")
-    return content
+    # Groq's gpt-oss models are reasoning models: without reasoning_effort they
+    # can burn the whole max_tokens budget on hidden reasoning and return an
+    # empty content string. Keep reasoning short and retry once with more room.
+    reasoning = url == GROQ_URL and "gpt-oss" in str(model).lower()
+    last_err = "Empty response content"
+    for tokens in (max_tokens, max_tokens * 2):
+        payload = {
+            "model": model,
+            "temperature": 0.3,
+            "max_tokens": tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        if reasoning:
+            payload["reasoning_effort"] = "low"
+        r = requests.post(url, headers=headers, timeout=timeout, json=payload)
+        if not r.ok:
+            txt = r.text or ""
+            if url == GROQ_URL and r.status_code == 429 and ("tokens per day" in txt.lower() or "tpd" in txt.lower()):
+                _GROQ_LLM_DEAD = True
+            raise RuntimeError(f"{r.status_code}: {txt[:260]}")
+        content = _safe_content(r.json())
+        if content:
+            return content
+        last_err = "Empty response content"
+    raise RuntimeError(last_err)
 
 def llm(system, user):
     global _GROQ_LLM_DEAD
@@ -201,15 +211,24 @@ def _compact_transcript_segments(segments, max_segs=70):
     keywords = ("wow", "crazy", "insane", "never", "best", "worst", "money", "million",
                 "win", "won", "lost", "secret", "impossible", "record", "world", "first",
                 "actually", "wait", "what", "why", "how", "omg", "no way", "bro", "stop")
-    scored = []
-    for i, s in enumerate(segments):
+
+    def score(s):
         t = s["text"].lower()
         kw = sum(3 for k in keywords if k in t)
         punct = 2 if any(p in t for p in ("!", "?")) else 0
-        scored.append((kw + punct + min(len(t.split()), 15) * 0.1, i, s))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    chosen_indices = sorted(set(i for _, i, _ in scored[:max_segs]))
-    return [segments[i] for i in chosen_indices]
+        return kw + punct + min(len(t.split()), 15) * 0.1
+
+    # One best segment per equal time slice, so the sample covers the whole
+    # video instead of clustering in a few loud moments.
+    n = len(segments)
+    chosen = []
+    for b in range(max_segs):
+        lo = b * n // max_segs
+        hi = max(lo + 1, (b + 1) * n // max_segs)
+        best_i = max(range(lo, min(hi, n)), key=lambda i: score(segments[i]))
+        chosen.append(best_i)
+    chosen = sorted(set(chosen))
+    return [segments[i] for i in chosen]
 
 def _pick_from_window(segments, source_title, min_s, max_s, n):
     transcript = "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segments)
@@ -281,9 +300,10 @@ def _local_fallback_highlights(segments, source_title, min_s, max_s, n):
     chosen = []
     used = []
     for score, start, end, text in candidates:
-        if any(abs(start - u) < 8 for u in used):
+        # skip anything that overlaps an already chosen clip (with 5s margin)
+        if any(start < ue + 5 and end > us - 5 for us, ue in used):
             continue
-        used.append(start)
+        used.append((start, end))
         words = text.replace("\n", " ").split()
         title = " ".join(words[:8]).strip(" .,!?")
         if not title:
@@ -304,16 +324,28 @@ def _local_fallback_highlights(segments, source_title, min_s, max_s, n):
 def pick_highlights(segments, source_title, min_s, max_s, n):
     print(f"[ai] picking up to {n} clips from {len(segments)} segments...", flush=True)
 
+    picked = []
     if not _GROQ_LLM_DEAD and segments:
-        compact = _compact_transcript_segments(segments, max_segs=70)
+        max_segs = min(120, max(70, 15 * max(1, n)))
+        compact = _compact_transcript_segments(segments, max_segs=max_segs)
         print(f"[ai] sending ONE compact LLM request ({len(compact)} segments)", flush=True)
         try:
             cands = _pick_from_window(compact, source_title, min_s, max_s, n)
             if cands:
                 cands.sort(key=lambda c: int(c.get("score", 0)), reverse=True)
-                print(f"[ai] LLM selected {len(cands)} clip(s)", flush=True)
-                return cands[:n]
+                picked = cands[:max(1, n)]
+                print(f"[ai] LLM selected {len(picked)} clip(s)", flush=True)
         except Exception as e:
             print(f"[ai] LLM compact call failed ({e}) — switching to local heuristic", flush=True)
 
-    return _local_fallback_highlights(segments, source_title, min_s, max_s, n)
+    # Top up with heuristic picks if the LLM returned fewer clips than asked
+    # (or failed), so a long video still yields multiple clips.
+    if len(picked) < n:
+        for cl in _local_fallback_highlights(segments, source_title, min_s, max_s, n):
+            if len(picked) >= n:
+                break
+            if any(cl["start"] < p["end"] + 5 and cl["end"] > p["start"] - 5 for p in picked):
+                continue
+            picked.append(cl)
+
+    return picked
