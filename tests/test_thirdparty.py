@@ -210,13 +210,82 @@ class CobaltCommunityTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()) as log:
                 path = thirdparty.download_cobalt_community(
                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
-                    ["https://relay.example"], rounds=3, delay=0)
+                    ["https://relay.example"], rounds=4, delay=0)
             self.assertEqual(path, os.path.join(d, "source.mp4"))
             self.assertEqual(os.path.getsize(path), len(MP4_BYTES))
+        # one request per round, quality stepping down each round
         self.assertEqual(len(posted), 4)
-        self.assertEqual([q for _, q in posted], ["720", "480", "360", "720"])
-        self.assertIn("Cobalt community round 2/3", log.getvalue())
-        self.assertIn("answered (q=720)", log.getvalue())
+        self.assertEqual([q for _, q in posted], ["1080", "720", "480", "360"])
+        self.assertIn("Cobalt community round 4/4", log.getvalue())
+        self.assertIn("answered (q=360)", log.getvalue())
+
+    def test_waits_for_rate_limit_reset_instead_of_hammering(self):
+        posted = []
+        sleeps = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            posted.append(json["videoQuality"])
+            if len(posted) == 1:
+                return FakeStream(json_data={
+                    "status": "error",
+                    "error": {"code": "relay.all_instances_failed"},
+                }, status=502, headers={"RateLimit-Remaining": "0",
+                                        "RateLimit-Reset": "180"})
+            return self.RELAY_TUNNEL
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", side_effect=fake_post), \
+                 mock.patch.object(thirdparty.requests, "get",
+                                   return_value=FakeStream(body=MP4_BYTES)), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda s: sleeps.append(s)), \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                path = thirdparty.download_cobalt_community(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    ["https://relay.example"], rounds=3, delay=0)
+            self.assertTrue(os.path.exists(path))
+        self.assertTrue(any(s >= 180 for s in sleeps), sleeps)
+        self.assertIn("rate limited", log.getvalue())
+        self.assertEqual(len(posted), 2)
+
+    def test_empty_tunnel_download_is_retried(self):
+        gets = []
+
+        def fake_get(url, **kwargs):
+            gets.append(url)
+            if len(gets) == 1:
+                return FakeStream(body=b"", headers={"Content-Length": "0"})
+            return FakeStream(body=MP4_BYTES)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post",
+                                   return_value=self.RELAY_TUNNEL), \
+                 mock.patch.object(thirdparty.requests, "get", side_effect=fake_get), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda *_: None), \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                path = thirdparty.download_cobalt_community(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    ["https://relay.example"], rounds=2, delay=0)
+            self.assertEqual(os.path.getsize(path), len(MP4_BYTES))
+        self.assertEqual(len(gets), 2)
+        self.assertIn("tunnel failed", log.getvalue())
+
+    def test_expired_tunnel_is_not_downloaded(self):
+        exp = (thirdparty.time.time() - 60) * 1000
+        tunnel = FakeStream(json_data={
+            "status": "tunnel",
+            "url": f"https://relay.example/tunnel/clxxped?id=1&exp={int(exp)}&sig=x"})
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", return_value=tunnel), \
+                 mock.patch.object(thirdparty.requests, "get",
+                                   side_effect=AssertionError("must not fetch expired tunnel")), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda *_: None), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    thirdparty.download_cobalt_community(
+                        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                        ["https://relay.example"], rounds=1, delay=0)
+        self.assertIn("expired", str(ctx.exception))
 
     def test_jwt_instance_is_skipped_after_first_refusal(self):
         calls = []
