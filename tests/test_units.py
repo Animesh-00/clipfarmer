@@ -231,6 +231,72 @@ class MediaTests(unittest.TestCase):
         self.assertLessEqual(end, 32.001)
         self.assertGreater(end, start)
 
+    def test_wrap_text_respects_width(self):
+        self.assertEqual(media._wrap_text("hello world", 20), ["hello world"])
+        lines = media._wrap_text("this is the craziest thing i have seen", 16)
+        self.assertEqual(lines, ["this is the", "craziest thing i", "have seen"])
+        self.assertEqual(media._wrap_text("", 10), [])
+        for line in lines:
+            self.assertLessEqual(len(line), 16)
+
+    def test_ass_time_format(self):
+        self.assertEqual(media._ass_time(0), "0:00:00.00")
+        self.assertEqual(media._ass_time(65.5), "0:01:05.50")
+        self.assertEqual(media._ass_time(-3), "0:00:00.00")
+
+    def test_ass_color_converts_rgb_to_bgr(self):
+        self.assertEqual(media._ass_color("#FFE600"), "&H0000E6FF&")
+        self.assertEqual(media._ass_color("#000000"), "&H00000000&")
+        self.assertEqual(media._ass_color("nope"), "&H0000E5FF&")
+
+    def test_caption_cues_split_words_and_timing(self):
+        segs = [
+            {"start": 10.0, "end": 13.0, "text": "this is absolutely insane right now"},
+            {"start": 5.0, "end": 9.0, "text": "outside clip"},
+        ]
+        cues = media._caption_cues(segs, 9.0, 13.0)
+        self.assertEqual([c["words"] for c in cues],
+                         [["this", "is", "absolutely"], ["insane", "right", "now"]])
+        self.assertEqual(cues[0]["start"], 10.0)
+        self.assertAlmostEqual(cues[-1]["end"], 13.0, places=3)
+        # key word = longest word in the cue ("absolutely", "insane")
+        self.assertEqual(cues[0]["words"][cues[0]["key"]], "absolutely")
+        self.assertEqual(cues[1]["words"][cues[1]["key"]], "insane")
+        for a, b in zip(cues, cues[1:]):
+            self.assertAlmostEqual(a["end"], b["start"], places=3)
+
+    def test_write_ass_outputs_pop_captions_with_highlight(self):
+        segs = [{"start": 0.5, "end": 2.0, "text": "this is insane"}]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "subs.ass")
+            media.write_ass(segs, 0.0, 2.0, p, highlight="#FFE600")
+            with open(p, encoding="utf-8") as f:
+                body = f.read()
+        self.assertIn("PlayResX: 1080", body)
+        self.assertIn("PlayResY: 1920", body)
+        self.assertIn("Style: Pop,DejaVu Sans,84", body)
+        self.assertIn("Dialogue: 0,0:00:00.50,0:00:02.00,Pop", body)
+        self.assertIn("THIS IS {\\c&H0000E6FF&}INSANE{\\c&H00FFFFFF&}", body)
+        self.assertIn("\\fscx78\\fscy78", body)
+        self.assertIn("\\t(0,90,\\fscx106\\fscy106)", body)
+        self.assertEqual(body.count("Dialogue:"), 1)
+
+    def test_pick_tweet_caption(self):
+        cfg = {"tweet_captions": ["  ", "one", "", "two"]}
+        seen = {media.pick_tweet_caption(cfg) for _ in range(30)}
+        self.assertTrue(seen <= {"one", "two"})
+        self.assertTrue(seen)
+        self.assertEqual(media.pick_tweet_caption({"tweet_captions": []}), "")
+        self.assertEqual(media.pick_tweet_caption({}), "")
+
+    def test_brand_defaults(self):
+        b = media._brand({"name": "  ", "handle": None})
+        self.assertEqual(b["name"], "ClipFarmer")
+        self.assertEqual(b["handle"], "")
+        b = media._brand({"name": "me", "handle": "@me", "logo": "assets/logo.png"})
+        self.assertEqual(b, {"name": "me", "handle": "@me", "logo": "assets/logo.png"})
+        self.assertIsNone(media._logo_path("does/not/exist.png"))
+
 
 class UploadTests(unittest.TestCase):
     def _run_upload(self, init_resp, put_resp=None):
