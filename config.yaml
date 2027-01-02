@@ -1,6 +1,13 @@
 channels:
   - handle: "HydraSZN"
     name: "HydraSZN"
+  - handle: "ishowspeed"
+    name: "ishowpeed"
+  - handle: "mrbeast"
+    name: "mrbeast"
+ - handle: "FamilyFriendly"
+    name: "FamilyFriendly"
+    
 
 # Set this to a direct YouTube URL to force-process one specific long video immediately (leave "" normally)
 # Also accepts several URLs separated by spaces or commas.
