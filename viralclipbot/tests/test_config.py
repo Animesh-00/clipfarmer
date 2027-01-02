@@ -1,4 +1,5 @@
 """Tests for configuration parsing and helper utilities."""
+import os
 from datetime import timedelta
 
 import pytest
@@ -80,18 +81,37 @@ def test_parse_channel_ids():
     assert parse_channel_ids(["a,b", " c "]) == frozenset({"a", "b", "c"})
 
 
-def test_dotenv_reader(tmp_path):
+def test_dotenv_reader(tmp_path, monkeypatch):
     dotenv = tmp_path / ".env"
     dotenv.write_text(
         "# comment\nYOUTUBE_API_KEY=secret-value\nOLLAMA_MODEL='llama3.2:3b'\n"
         'CLIP_MIN_SEC="20"\nexport ALLOW_CREATIVE_COMMONS=false\nNOT_A_PAIR\n',
         encoding="utf-8",
     )
+    # Isolate from the real process environment: Settings.from_env() merges
+    # .env with os.environ, and CI (or a developer's shell) may set
+    # YOUTUBE_API_KEY and other variables that would override the file.
+    monkeypatch.setattr(os, "environ", {})
     settings = Settings.from_env(env_file=str(dotenv))
-    assert settings.youtube_api_key == "secret-value"
-    assert settings.ollama_model == "llama3.2:3b"
+    # Compare without echoing the values so a regression can never print a
+    # real API key into the test log.
+    assert (settings.youtube_api_key == "secret-value") is True
+    assert (settings.ollama_model == "llama3.2:3b") is True
     assert settings.clip_min_sec == 20.0
     assert settings.allow_creative_commons is False
+
+
+def test_process_env_overrides_dotenv(tmp_path, monkeypatch):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "YOUTUBE_API_KEY=file-value\nOLLAMA_MODEL='qwen2.5:7b'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(os, "environ", {"YOUTUBE_API_KEY": "env-value"})
+    settings = Settings.from_env(env_file=str(dotenv))
+    assert (settings.youtube_api_key == "env-value") is True
+    # Values only present in .env still apply.
+    assert settings.ollama_model == "qwen2.5:7b"
 
 
 def test_parse_duration_offset():
