@@ -9,10 +9,18 @@ download_height: 1080
 
 # Third-party download sources: the video comes from someone else's server, so
 # YouTube sees that server's IP and never asks the runner to sign in.
-# Order tried: cobalt_api_url (if set) -> ytagent cobalt_community -> Piped instances.
+# Order tried: cobalt_api_url (if set) -> Cobalt community (retried) -> Piped.
 # Set thirdparty_first: false to try yt-dlp with cookies/POT first instead.
 download:
   thirdparty_first: true
+  cobalt_instances:
+    - "https://api.cobalt.liubquanti.click"
+    - "https://api-cobalt.eversiege.network"
+    - "https://api.qwkuns.me"
+    - "https://apicobalt.mgytr.top"
+    - "https://nuko-c.meowing.de"
+    - "https://kitty.tame.gg"
+  cobalt_rounds: 3
   piped_instances:
     - "https://api.piped.private.coffee"
     - "https://pipedapi.ducks.party"
