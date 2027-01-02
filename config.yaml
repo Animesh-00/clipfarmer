@@ -7,20 +7,18 @@ force_video_url: ""
 
 download_height: 1080
 
-# Third-party download sources: the video comes from someone else's server, so
-# YouTube sees that server's IP and never asks the runner to sign in.
-# Order tried: cobalt_api_url (if set) -> Cobalt community (retried) -> Piped.
-# Set thirdparty_first: false to try yt-dlp with cookies/POT first instead.
+# Download order: yt-dlp with your account cookies + local POT provider first
+# (most reliable). Third-party relays only run as a fallback and fail fast:
+# public Cobalt instances are usually Cloudflare-blocked or rate limited.
+# To use your own Cobalt server, set COBALT_API_URL (and COBALT_API_KEY) in
+# repo Secrets — the workflow passes them through as env vars.
 download:
-  thirdparty_first: true
-  # Only list instances that answer without a login/JWT; the rest just waste time.
-  # The relay is rate limited (5 requests / 3 min), so the code waits for the
-  # limit to reset between rounds instead of hammering it.
+  thirdparty_first: false
   cobalt_instances:
     - "https://api.cobalt.liubquanti.click"
     - "https://cobaltapi.cjs.nz"
     - "https://rue-cobalt.xenon.zone"
-  cobalt_rounds: 6
+  cobalt_rounds: 2
   piped_instances:
     - "https://api.piped.private.coffee"
     - "https://pipedapi.ducks.party"
@@ -68,6 +66,7 @@ clip:
   watermark_text: "youtube.com/@theusernameistakenbutiamnot"
   watermark_margin_v: 54
   watermark_font_size: 13
+  # phonk beat: ducked under the voice, fills the gaps
   bg_music_volume: 0.18
   auto_phonk_bed: true
 

@@ -1,6 +1,6 @@
 import os, glob, subprocess, time, requests, shutil, wave, array, math, random
 from .config import CFG
-from . import thirdparty
+from . import thirdparty, reframe
 
 def _duration(path):
     try:
@@ -558,10 +558,22 @@ def _caption_cues(segments, clip_start, clip_end, words_per_cue=3):
     return cues
 
 
+def _hook_rows(hook, width=16, max_rows=3, max_chars=64):
+    text = " ".join(str(hook or "").upper().split())[:max_chars]
+    if not text:
+        return []
+    return _wrap_text(text, width)[:max_rows]
+
+
 def write_ass(segments, clip_start, clip_end, path, font_size=84,
-              highlight="#FFE600", margin_v=330, play=(1080, 1920)):
+              highlight="#FFE600", margin_v=330, play=(1080, 1920),
+              hook="", hook_font_size=72, hook_margin_v=420, progress_bar=False):
     """Viral-style captions: 1-3 uppercase words per cue, pop animation and a
-    highlighted key word. Rendered by ffmpeg's `ass` filter."""
+    highlighted key word. Rendered by ffmpeg's `ass` filter.
+
+    If `hook` is given, a big headline is shown at the top for the first
+    ~2.8 seconds to grab attention in the feed.
+    """
     hi = _ass_color(highlight)
     white = "&H00FFFFFF&"
     head = (
@@ -574,11 +586,32 @@ def write_ass(segments, clip_start, clip_end, path, font_size=84,
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Pop,DejaVu Sans,{int(font_size)},{white},{white},"
-        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,{int(margin_v)},1\n\n"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,{int(margin_v)},1\n"
+        f"Style: Hook,DejaVu Sans,{int(hook_font_size)},{hi},{hi},"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,10,0,8,80,80,{int(hook_margin_v)},1\n"
+        f"Style: Bar,DejaVu Sans,20,{hi},{hi},&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
         "MarginV, Effect, Text\n"
     )
     lines = []
+    if progress_bar:
+        total = max(0.2, float(clip_end) - float(clip_start))
+        ms = int(total * 1000)
+        # a thin bar at the very top that fills left-to-right with the clip
+        bar_text = (f"{{\\an7\\pos(0,0)\\p1\\c{hi}\\fscx0\\t(0,{ms},\\fscx100)}}"
+                    f"m 0 0 l {int(play[0])} 0 {int(play[0])} 14 0 14{{\\p0}}")
+        lines.append(
+            f"Dialogue: 2,{_ass_time(0)},{_ass_time(total)},Bar,,0,0,0,,{bar_text}"
+        )
+    rows = _hook_rows(hook)
+    if rows:
+        hook_dur = max(0.5, min(2.8, float(clip_end) - float(clip_start)))
+        hook_text = "\\N".join(rows)
+        hook_text = ("{\\fscx72\\fscy72\\t(0,110,\\fscx108\\fscy108)"
+                     "\\t(110,190,\\fscx100\\fscy100)\\fad(120,280)}") + hook_text
+        lines.append(
+            f"Dialogue: 1,{_ass_time(0)},{_ass_time(hook_dur)},Hook,,0,0,0,,{hook_text}"
+        )
     for cue in _caption_cues(segments, clip_start, clip_end):
         rows, cur, cur_len = [], [], 0
         for i, w in enumerate(cue["words"]):
@@ -633,14 +666,28 @@ def pick_tweet_caption(cfg):
 
 
 def _make_phonk_bed(out_wav, dur):
+    # Dark trap/phonk-flavoured bed synthesised by ffmpeg (no music files or
+    # licences needed): 132 BPM half-time feel with a sliding 808 sub, a punchy
+    # kick on every beat, a snare on beats 2 and 4, 8th-note hats and a sparse
+    # cowbell melody. The mix ducks it under the speaker's voice.
+    dur = max(0.5, float(dur))
+    b = 0.4545  # one beat at 132 BPM
+    expr = (
+        "0.55*sin(2*PI*55*t)*(0.6+0.4*sin(2*PI*0.5*t))"                       # 808 sub
+        f"+0.70*sin(2*PI*(50*mod(t,{b})+3*(1-exp(-30*mod(t,{b})))))*exp(-14*mod(t,{b}))"  # kick
+        f"+if(eq(mod(floor(t/{b}),2),1),0.45*(random(0)-0.5)*exp(-25*mod(t,{b})),0)"       # snare 2 & 4
+        f"+0.10*(random(1)-0.5)*exp(-70*mod(t,{b / 2:.5f}))"                   # hats
+        f"+0.10*sin(2*PI*587*t)*exp(-11*mod(t,{b * 4}))"                       # cowbell D5
+        f"+0.08*sin(2*PI*440*t)*exp(-11*mod(t+{b * 2}, {b * 4}))"              # cowbell A4
+    )
     subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", f"sine=frequency=55:duration={dur:.2f}",
-        "-af", "volume=0.35,tremolo=f=2.0:d=0.85",
+        "ffmpeg", "-nostdin", "-y", "-f", "lavfi",
+        "-i", f"aevalsrc='{expr}':s=44100:d={dur:.2f}",
+        "-af", "alimiter=limit=0.8",
         "-c:a", "pcm_s16le", out_wav
     ], check=True, capture_output=True)
 
-def make_clip(src, start, end, out_path, srt_path=None, segments=None):
+def make_clip(src, start, end, out_path, srt_path=None, segments=None, hook=""):
     c = CFG["clip"]
     brand = _brand(CFG.get("brand"))
     logo = _logo_path(brand["logo"])
@@ -679,7 +726,11 @@ def make_clip(src, start, end, out_path, srt_path=None, segments=None):
             write_ass(segments, start, end, os.path.join(work_dir, "subs.ass"),
                       font_size=c.get("caption_font_size", 84),
                       highlight=c.get("caption_highlight", "#FFE600"),
-                      margin_v=c.get("caption_margin_v", 330))
+                      margin_v=c.get("caption_margin_v", 330),
+                      hook=(hook if c.get("hook_card", True) else ""),
+                      hook_font_size=c.get("hook_font_size", 72),
+                      hook_margin_v=c.get("hook_margin_v", 420),
+                      progress_bar=c.get("progress_bar", True))
             ass_name = "subs.ass"
         elif srt_path and os.path.exists(srt_path):
             shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
@@ -734,9 +785,25 @@ def make_clip(src, start, end, out_path, srt_path=None, segments=None):
     wm_margin_v = c.get("watermark_margin_v", 54)
     wm_font_size = c.get("watermark_font_size", 13)
 
-    # ---- video filter chain ----
+    # ---- video filter chain: auto-reframe on the speaker, else centred ----
     chain = []
-    if c.get("zoom_effect", True):
+    zoom_effect = c.get("zoom_effect", True)
+    follow = None
+    if c.get("face_follow", True) and zoom_effect:
+        try:
+            follow = reframe.plan(src, start, end, W, H)
+        except Exception as e:
+            print(f"[media] face-follow skipped ({str(e)[:110]}) — centred crop", flush=True)
+            follow = None
+    if follow:
+        big_w, big_h = follow["scale"]
+        chain += [
+            f"scale={big_w}:{big_h}:flags=lanczos",
+            f"crop={W}:{H}:x='{follow['x_expr']}':y='{follow['y_expr']}'",
+        ]
+        print(f"[media] 🎯 following the speaker (zoom ×{follow['zoom']:.2f}, "
+              f"{follow['faces']} face samples)", flush=True)
+    elif zoom_effect:
         sw = int(round(W * 1.10)) // 2 * 2
         sh = int(round(H * 1.10)) // 2 * 2
         chain += [
@@ -801,10 +868,13 @@ def make_clip(src, start, end, out_path, srt_path=None, segments=None):
         n_inputs += 1
     elif c.get("auto_phonk_bed", True):
         bed = os.path.join(work_dir, "phonk_bed.wav")
-        _make_phonk_bed(bed, dur)
-        cmd += ["-i", bed]
-        audio_in = n_inputs
-        n_inputs += 1
+        try:
+            _make_phonk_bed(bed, dur)
+            cmd += ["-i", bed]
+            audio_in = n_inputs
+            n_inputs += 1
+        except Exception as e:
+            print(f"[media] ⚠️ music bed failed ({str(e)[:120]}) — voice only", flush=True)
     logo_idx = None
     if logo:
         cmd += ["-i", logo]
@@ -828,19 +898,33 @@ def make_clip(src, start, end, out_path, srt_path=None, segments=None):
     if logo:
         fc.append(f"[{vlabel}][wm]overlay=x=(W-w)/2:y=H-h-{S(48)}[v2]")
         vlabel = "v2"
-    fc.append(f"[{vlabel}]fade=t=in:st=0:d=0.12:color=white[vout]")
+    out_start = max(0.0, dur - 0.3)
+    fc.append(
+        f"[{vlabel}]fade=t=in:st=0:d=0.12:color=white,"
+        f"fade=t=out:st={out_start:.2f}:d=0.3[vout]")
 
     if audio_in is not None:
         if has_audio:
+            # Voice is normalised to YouTube's -14 LUFS; the music bed is
+            # side-chain ducked under speech so the speaker stays clear.
             fc.append(
-                f"[0:a]volume=1.0[voice];[{audio_in}:a]volume={vol},"
-                f"atrim=0:{dur:.3f}[music];"
-                f"[voice][music]amix=inputs=2:duration=first:"
-                f"dropout_transition=2,alimiter=limit=0.95[aout]")
+                "[0:a]aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                "asplit=2[voice][vkey]")
+            fc.append(
+                f"[{audio_in}:a]volume={vol},atrim=0:{dur:.3f},"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo[music]")
+            fc.append(
+                "[music][vkey]sidechaincompress=threshold=0.04:ratio=8:"
+                "attack=20:release=300[duck]")
+            fc.append(
+                "[voice][duck]amix=inputs=2:duration=first:dropout_transition=2,"
+                "loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,"
+                f"afade=t=out:st={out_start:.3f}:d=0.3[aout]")
         else:
             fc.append(
                 f"[{audio_in}:a]volume={vol},atrim=0:{dur:.3f},"
-                f"alimiter=limit=0.95[aout]")
+                "loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,"
+                f"afade=t=out:st={out_start:.3f}:d=0.3[aout]")
         maps = ["-map", "[vout]", "-map", "[aout]"]
     else:
         maps = ["-map", "[vout]", "-map", "0:a?"]
