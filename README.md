@@ -56,15 +56,22 @@ sign-in are needed:
 
 ```text
 download_video(url)
-  ├─ 1. Cobalt API          (if download.cobalt_api_url / COBALT_API_URL is set)
-  ├─ 2. ytagent cobalt_community (built-in list of public Cobalt instances)
-  ├─ 3. Piped instances     (download.piped_instances in config.yaml)
-  └─ 4. yt-dlp + ytagent    (old path, uses cookies / PO token / YT_PROXY)
+  ├─ 1. Cobalt API            (if download.cobalt_api_url / COBALT_API_URL is set)
+  ├─ 2. Cobalt community      (public relays/instances, retried, quality fallback)
+  ├─ 3. Piped instances       (download.piped_instances in config.yaml)
+  └─ 4. yt-dlp + ytagent      (old path, uses cookies / PO token / YT_PROXY)
 ```
 
 - Public Cobalt instances usually serve the best quality (720p muxed); Piped
   instances currently serve 360p. Both are full videos with audio, which is
   what the clip renderer and transcription need.
+- The Cobalt community step is built to cope with flaky public relays: it tries
+  each instance up to 3 times (`download.cobalt_rounds`) and falls back through
+  720p → 480p → 360p on each round. Instances that ask for a JWT/token are
+  skipped after the first refusal. On a fresh MrBeast upload the relay
+  `api.cobalt.liubquanti.click` often answers only after a few attempts.
+- Cobalt instances are listed in `config.yaml` under `download.cobalt_instances`;
+  override locally with `COBALT_INSTANCES=https://a,https://b`.
 - Piped instances are set in `config.yaml` under `download.piped_instances`
   (currently `api.piped.private.coffee` and `pipedapi.ducks.party`); override
   locally with `PIPED_INSTANCES=https://a,https://b`.
@@ -87,18 +94,22 @@ ERROR: [youtube] <id>: Sign in to confirm you're not a bot. Use --cookies-from-b
 GitHub-hosted runners use datacenter IPs that YouTube flags. The PO token provider
 (and `ytagent`) reduce the problem but do not bypass IP-based login checks, so on
 GitHub's machines most player clients still fail. The download step now prints
-diagnostics first: whether `cookies.txt` was found and which auth cookies it holds,
-whether the POT provider is reachable, and whether `YT_PROXY` is set.
+diagnostics first: whether `cookies.txt` was found, which auth cookies it holds
+and which login cookies are missing, a live `cookie login check: signed in` /
+`NOT signed in` line, whether the POT provider is reachable, and whether
+`YT_PROXY` is set.
 
 Ways to get downloads through, roughly best first:
 
 1. **Third-party sources (default)** — see the section above; this is what the
    pipeline now tries first.
 2. **Fresh account cookies (`YT_COOKIES`)** — export `cookies.txt` in Netscape format
-   from a signed-in YouTube session in a private window, then base64-encode it into
-   the `YT_COOKIES` secret. Session cookies expire and rotate; re-export when the
-   log says `auth: NONE` or downloads start failing again. Prefer a spare account:
-   YouTube can suspend accounts whose cookies are used by automation.
+   from a signed-in YouTube session in a private window (include HttpOnly cookies),
+   then base64-encode it into the `YT_COOKIES` secret. A complete signed-in jar
+   contains `__Secure-1PSID`, `__Secure-3PSID`, `SAPISID` and `LOGIN_INFO`; if the
+   log shows `missing: ...` or `cookie login check: NOT signed in`, re-export.
+   Session cookies expire and rotate; prefer a spare account: YouTube can suspend
+   accounts whose cookies are used by automation.
 3. **Residential proxy (`YT_PROXY`)** — set the secret to an HTTP/SOCKS proxy URL.
    It is passed to `yt-dlp`, `ytagent` and the monitor lookups, and changes the IP
    YouTube sees, which is usually the actual blocker.
