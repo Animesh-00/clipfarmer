@@ -21,6 +21,7 @@ def test_defaults_from_empty_env():
     assert settings.allowed_channel_ids == frozenset()
     assert settings.allow_creative_commons is True
     assert settings.search_license == ""
+    assert settings.search_duration == ""
     assert settings.include_shorts is False
     assert settings.use_transcript_api is True
 
@@ -33,6 +34,18 @@ def test_search_license_normalization():
     assert Settings.from_env({"SEARCH_LICENSE": ""}).search_license == ""
     with pytest.raises(ConfigError):
         Settings.from_env({"SEARCH_LICENSE": "bogus"})
+
+
+def test_search_duration_normalization():
+    assert Settings.from_env({"SEARCH_DURATION": ""}).search_duration == ""
+    assert Settings.from_env({"SEARCH_DURATION": "auto"}).search_duration == ""
+    assert Settings.from_env({"SEARCH_DURATION": "any"}).search_duration == "any"
+    assert Settings.from_env({"SEARCH_DURATION": "short"}).search_duration == "short"
+    assert Settings.from_env({"SEARCH_DURATION": "medium"}).search_duration == "medium"
+    assert Settings.from_env({"SEARCH_DURATION": "long"}).search_duration == "long"
+    assert Settings.from_env({"SEARCH_DURATION": "long-form"}).search_duration == "long"
+    with pytest.raises(ConfigError):
+        Settings.from_env({"SEARCH_DURATION": "bogus"})
 
 
 def test_env_override_parsing():
@@ -49,6 +62,8 @@ def test_env_override_parsing():
         "TARGET_FPS": "25",
         "ALLOWED_CHANNEL_IDS": "UC_a, UC_b ,,UC_c",
         "ALLOW_CREATIVE_COMMONS": "false",
+        "SEARCH_LICENSE": "any",
+        "SEARCH_DURATION": "long",
         "INCLUDE_SHORTS": "yes",
         "USE_TRANSCRIPT_API": "0",
         "OLLAMA_TIMEOUT_SEC": "90",
@@ -64,6 +79,8 @@ def test_env_override_parsing():
     assert (settings.target_width, settings.target_height, settings.target_fps) == (720, 1280, 25)
     assert settings.allowed_channel_ids == frozenset({"UC_a", "UC_b", "UC_c"})
     assert settings.allow_creative_commons is False
+    assert settings.search_license == "any"
+    assert settings.search_duration == "long"
     assert settings.include_shorts is True
     assert settings.use_transcript_api is False
     assert settings.ollama_timeout_sec == 90
@@ -78,6 +95,7 @@ def test_env_override_parsing():
         {"TARGET_WIDTH": "1081", "TARGET_HEIGHT": "1920"},
         {"MAX_CLIPS_PER_VIDEO": "0"},
         {"MAX_SOURCE_DURATION_SEC": "30", "CLIP_MAX_SEC": "60"},
+        {"SEARCH_DURATION": "bogus"},
     ],
 )
 def test_invalid_config_raises(env):

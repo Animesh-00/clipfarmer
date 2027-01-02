@@ -97,10 +97,13 @@ def download_video(
     try:
         utils.run_command(cmd, timeout=timeout)
     except utils.CommandError as exc:
-        raise DownloadError(
-            f"yt-dlp failed for {video_id}: {exc}. If YouTube asked for a sign-in or "
-            "bot check, do not bypass it — use a video whose download is openly available."
-        ) from exc
+        hint = (
+            "If YouTube asked for a sign-in or bot check, do not bypass it — use a video "
+            "whose download is openly available. YouTube often blocks downloads from "
+            "GitHub-hosted runners; running ViralClipBot on your own computer or a "
+            "self-hosted runner avoids that."
+        )
+        raise DownloadError(f"yt-dlp failed for {video_id}: {exc}. {hint}") from exc
 
     source = find_downloaded_source(video_id, settings)
     if source is None:
