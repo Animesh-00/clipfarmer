@@ -62,8 +62,15 @@ jobs:
             echo "$CLEAN_COOKIES" | base64 --decode -i > cookies.txt
             sed -i 's/\r$//' cookies.txt
             echo "Cookies size: $(wc -c < cookies.txt) bytes"
+            echo "Cookie lines: $(grep -c -v '^#' cookies.txt || true)"
+            if grep -q "__Secure-1PSID" cookies.txt; then
+              echo "Auth cookie __Secure-1PSID: present"
+            else
+              echo "Auth cookie __Secure-1PSID: MISSING - export cookies from a signed-in YouTube session"
+            fi
           else
             : > cookies.txt
+            echo "YT_COOKIES secret is not set - YouTube bot check will likely block downloads from GitHub runners"
           fi
 
       - name: Run ClipFarmer
@@ -74,6 +81,7 @@ jobs:
           YT_CLIENT_ID:        ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET:    ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN:    ${{ secrets.YT_REFRESH_TOKEN }}
+          YT_PROXY:            ${{ secrets.YT_PROXY }}
         run: python -m src.main
 
       - name: Persist state
