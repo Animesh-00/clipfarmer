@@ -162,7 +162,7 @@ def plan(src, start, end, out_w=1080, out_h=1920, fps=2.0):
         return None
 
     sm = _smooth(dets, fps)
-    face_h = sorted(d[3] for d in found)[len(found) // 2]
+    face_h = sorted(d[2] for d in found)[len(found) // 2]
     # aim for the face to fill ~24% of the frame height, 1.05x..1.75x zoom
     zoom = max(1.05, min(1.75, 0.24 / max(face_h, 0.02)))
 
