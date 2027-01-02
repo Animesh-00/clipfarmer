@@ -20,8 +20,19 @@ def test_defaults_from_empty_env():
     assert (settings.target_width, settings.target_height, settings.target_fps) == (1080, 1920, 30)
     assert settings.allowed_channel_ids == frozenset()
     assert settings.allow_creative_commons is True
+    assert settings.search_license == ""
     assert settings.include_shorts is False
     assert settings.use_transcript_api is True
+
+
+def test_search_license_normalization():
+    assert Settings.from_env({"SEARCH_LICENSE": "cc"}).search_license == "creativeCommon"
+    assert Settings.from_env({"SEARCH_LICENSE": "creativeCommon"}).search_license == "creativeCommon"
+    assert Settings.from_env({"SEARCH_LICENSE": "any"}).search_license == "any"
+    assert Settings.from_env({"SEARCH_LICENSE": "youtube"}).search_license == "youtube"
+    assert Settings.from_env({"SEARCH_LICENSE": ""}).search_license == ""
+    with pytest.raises(ConfigError):
+        Settings.from_env({"SEARCH_LICENSE": "bogus"})
 
 
 def test_env_override_parsing():
