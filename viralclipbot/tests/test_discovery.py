@@ -80,13 +80,16 @@ class FakeClient:
         self.search_calls = []
         self.videos_calls = []
 
-    def search_video_ids(self, query, max_results=20, published_after=None, order="viewCount"):
+    def search_video_ids(
+        self, query, max_results=20, published_after=None, order="viewCount", video_license=None
+    ):
         self.search_calls.append(
             {
                 "query": query,
                 "max_results": max_results,
                 "published_after": published_after,
                 "order": order,
+                "video_license": video_license,
             }
         )
         return list(self.ids[:max_results])
@@ -352,6 +355,45 @@ def test_discover_videos_accepts_absolute_timestamp():
     assert client.search_calls[0]["published_after"] == "2026-12-01T00:00:00Z"
 
 
+def test_discover_videos_defaults_to_creative_commons_license_filter():
+    client = FakeClient([])
+    discovery.discover_videos("money", client, Settings(), max_videos=5, now=NOW)
+    assert client.search_calls[0]["video_license"] == "creativeCommon"
+
+
+def test_discover_videos_license_filter_with_allowlist_and_override():
+    client = FakeClient([])
+    discovery.discover_videos(
+        "money",
+        client,
+        Settings(allowed_channel_ids=frozenset({"UC_own"})),
+        max_videos=5,
+        now=NOW,
+    )
+    assert client.search_calls[0]["video_license"] == "any"
+
+    client = FakeClient([])
+    discovery.discover_videos(
+        "money", client, Settings(), max_videos=5, license_filter="any", now=NOW
+    )
+    assert client.search_calls[0]["video_license"] == "any"
+
+
+def test_resolve_license_filter_precedence():
+    assert discovery.resolve_license_filter(Settings()) == "creativeCommon"
+    assert discovery.resolve_license_filter(Settings(), explicit="any") == "any"
+    assert discovery.resolve_license_filter(Settings(search_license="youtube")) == "youtube"
+    assert (
+        discovery.resolve_license_filter(Settings(search_license="youtube"), explicit="cc")
+        == "creativeCommon"
+    )
+    assert discovery.resolve_license_filter(Settings(allowed_channel_ids=frozenset({"UC_x"}))) == "any"
+    assert discovery.resolve_license_filter(Settings(allow_creative_commons=False)) == "any"
+    assert discovery.resolve_license_filter(Settings(), user_confirmed=True) == "any"
+    with pytest.raises(ValueError):
+        discovery.resolve_license_filter(Settings(), explicit="bogus")
+
+
 # ---------------------------------------------------------------------------
 # Payload save/load
 # ---------------------------------------------------------------------------
@@ -494,6 +536,30 @@ def test_client_search_passes_published_after(tmp_path):
     assert seen["publishedAfter"] == "2027-01-01T00:00:00Z"
     assert seen["q"] == "money"
     assert seen["maxResults"] == 10
+
+
+def test_client_search_license_filter_param_and_cache_key(tmp_path):
+    seen = []
+
+    def handler(**params):
+        seen.append(dict(params))
+        return {"items": [{"id": {"videoId": "cc1"}}]}
+
+    client, _ = make_client(tmp_path, FakeService(search_handler=handler))
+    assert client.search_video_ids("money", max_results=2, video_license="creativeCommon") == ["cc1"]
+    assert seen[0]["videoLicense"] == "creativeCommon"
+
+    # Same license -> disk cache hit, no new API call.
+    assert client.search_video_ids("money", max_results=2, video_license="creativeCommon") == ["cc1"]
+    assert len(seen) == 1
+
+    # A different license is a different cache key and drops the API filter.
+    client.search_video_ids("money", max_results=2, video_license="any")
+    assert len(seen) == 2
+    assert "videoLicense" not in seen[1]
+
+    with pytest.raises(ValueError):
+        client.search_video_ids("money", max_results=2, video_license="bogus")
 
 
 def test_client_get_videos_chunks_and_caches(tmp_path):

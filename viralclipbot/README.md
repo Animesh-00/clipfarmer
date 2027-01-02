@@ -126,9 +126,10 @@ TARGET_HEIGHT=1920
 TARGET_FPS=30
 ALLOWED_CHANNEL_IDS=             # comma-separated channel IDs you own/may clip
 ALLOW_CREATIVE_COMMONS=true
+SEARCH_LICENSE=                   # creativeCommon | any | youtube (empty = auto)
 ```
 
-Additional options (see `.env.example`): `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `USE_TRANSCRIPT_API`, `CACHE_DIR`, `CACHE_TTL_HOURS`, `OLLAMA_TIMEOUT_SEC`, `INCLUDE_SHORTS`, `MAX_SOURCE_DURATION_SEC`, `FFMPEG_BIN`, `FFPROBE_BIN`, `YTDLP_BIN`.
+Additional options (see `.env.example`): `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `USE_TRANSCRIPT_API`, `CACHE_DIR`, `CACHE_TTL_HOURS`, `OLLAMA_TIMEOUT_SEC`, `INCLUDE_SHORTS`, `MAX_SOURCE_DURATION_SEC`, `SEARCH_LICENSE`, `FFMPEG_BIN`, `FFPROBE_BIN`, `YTDLP_BIN`.
 
 ---
 
@@ -159,6 +160,7 @@ python -m viralclipbot discover \
 
 - `--published-after` accepts offsets (`7d`, `12h`, `90m`), an ISO timestamp, or `none`.
 - `--order` accepts `viewCount`, `relevance`, `date`, `rating`.
+- `--license` uses the official YouTube search `videoLicense` filter: `creativeCommon`, `any`, or `youtube`. By default the search asks YouTube for Creative Commons videos only (`creativeCommon`), because standard-license videos are blocked by the rights gate unless the channel is allowlisted or you pass `--i-have-rights`. When allowlisted channels or `--i-have-rights` are in play, the default becomes `any`. Set `SEARCH_LICENSE` in the environment / `.env` to change the default.
 - `--include-shorts` includes videos ≤ 60 s (they get a low duration-fit score).
 - `--json` prints the full ranked candidates JSON to stdout instead of a table.
 - The search pool is up to 2× `--max-videos` (capped at 50) so filtering still leaves up to `--max-videos` candidates. Every skipped video is logged with a reason and stored in the payload's `skipped` list.
