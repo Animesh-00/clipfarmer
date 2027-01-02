@@ -322,7 +322,7 @@ The suite runs fully offline:
 - `tests/test_discovery.py` — metadata parsing, title hooks, duration/velocity/engagement scoring, viral-score math, filters, end-to-end `discover_videos` with a fake client, JSON round-trip, and `YouTubeClient` pagination, caching, transient retries with backoff, quota and rate-limit errors (not retried).
 - `tests/test_clipper.py` — SRT timing/wrapping, ASS caption and title generation, escaping, bounded text lines.
 - `tests/test_config.py` — env parsing, validation errors, `.env` reader, duration parsing.
-- `tests/test_cli.py` — `run` keeps expanding the search until `--min-clips` are rendered, stops early once reached, and respects `--max-candidates`.
+- `tests/test_cli.py` — `run` keeps expanding the search until `--min-clips` are rendered, stops early once reached, respects `--max-candidates`, and stops immediately on a YouTube bot check.
 
 For a real end-to-end run you need FFmpeg, yt-dlp, an API key, and a video you are allowed to use (for example your own channel or a Creative Commons video).
 
@@ -373,3 +373,25 @@ viralclipbot/
 | FFmpeg missing encoders | Install a full FFmpeg build (`libx264`, `aac`). |
 | Clip has no captions | The transcript API had no captions and Whisper found no speech, or `--no-captions` was used. |
 | `face`/quality issues | This tool center-crops to 9:16 (safe framing). Review clips before posting. |
+
+### Downloads blocked on GitHub-hosted runners (`Sign in to confirm you're not a bot`)
+
+YouTube refuses downloads from GitHub's datacenter IPs. This is a network-level block, not a bug in ViralClipBot, and the tool will **not** bypass it with cookies, PO tokens, or other workarounds. `run` detects the bot check on the first download, stops immediately, and prints this explanation.
+
+To get clips from the GitHub workflow, run it on a **self-hosted runner** on your own computer (a normal home internet connection is not blocked):
+
+1. On your computer, install the runner: open your repo on GitHub → **Settings → Actions → Runners → New self-hosted runner**, then follow the download/configure commands shown there (Linux, macOS, or Windows). Install `ffmpeg` and `ollama` (`ollama pull llama3.2:3b`) on that machine.
+2. In `.github/workflows/viralclipbot.yml`, change one line:
+   ```yaml
+   runs-on: self-hosted
+   ```
+   (instead of `runs-on: ubuntu-latest`) and commit.
+3. Start the runner (`./run.sh` or `run.cmd`). Trigger the workflow with **Run workflow** — the clips will be in the `viralclipbot-clips-*` artifact as before.
+
+Or skip GitHub entirely and run it directly on your computer:
+
+```bash
+python -m viralclipbot run --query "how to save money" --max-videos 5 --clips-per-video 3
+```
+
+Clips are written to `viralclipbot/output/<video_id>/` and are never uploaded or posted anywhere.
