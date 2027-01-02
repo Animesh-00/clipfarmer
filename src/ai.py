@@ -172,6 +172,36 @@ def transcribe(chunks):
     print(f"[ai] transcript complete: {len(all_segs)} segments", flush=True)
     return all_segs
 
+def transcribe_local(chunks):
+    """Whole-video transcription on the runner with faster-whisper (no API key)."""
+    model_name = (CFG.get("llm") or {}).get("local_whisper_model", "base")
+    print(f"[ai] local Whisper ({model_name}) transcribing {len(chunks)} chunk(s)...", flush=True)
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        print(f"[ai] faster-whisper not installed: {e}", flush=True)
+        return []
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    all_segs = []
+    for idx, ch in enumerate(chunks, 1):
+        path = ch["path"]
+        offset = ch.get("start", 0.0)
+        segments, _ = model.transcribe(path, vad_filter=True)
+        n = 0
+        for s in segments:
+            txt = (s.text or "").strip()
+            if txt:
+                all_segs.append({
+                    "start": float(s.start) + offset,
+                    "end": float(s.end) + offset,
+                    "text": txt,
+                })
+                n += 1
+        print(f"[ai] local Whisper chunk {idx}/{len(chunks)} done ({n} segments)", flush=True)
+    all_segs.sort(key=lambda x: x["start"])
+    print(f"[ai] local transcript complete: {len(all_segs)} segments", flush=True)
+    return all_segs
+
 def transcribe_local_window(video_path, start, end, work_dir):
     print(f"[ai] local Whisper fallback for clip {start:.1f}s → {end:.1f}s...", flush=True)
     import subprocess
