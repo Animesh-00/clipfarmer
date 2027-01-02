@@ -73,18 +73,25 @@ def process_video(video, state, budget):
         for i, cl in enumerate(clips):
             if budget <= 0:
                 break
-            key = f"{video['id']}:{int(cl['start'])}:{int(cl['end'])}"
+            c_start = max(0.0, float(cl["start"]))
+            c_end = float(cl["end"])
+            if dur > 0:
+                c_end = min(c_end, dur)
+            if c_end - c_start < 5:
+                print(f"[!] skipping clip with invalid window {c_start:.1f}s → {c_end:.1f}s", flush=True)
+                continue
+            key = f"{video['id']}:{int(c_start)}:{int(c_end)}"
             if key in state["uploaded_clips"]:
                 continue
 
             srt = os.path.join(work, f"sub{i}.srt")
             if segs:
-                media.write_srt(segs, cl["start"], cl["end"], srt)
+                media.write_srt(segs, c_start, c_end, srt)
             else:
                 srt = None
 
             out = os.path.join(work, f"clip{i}.mp4")
-            media.make_clip(src, cl["start"], cl["end"], out, srt)
+            media.make_clip(src, c_start, c_end, out, srt)
 
             title = (
                 (cl.get("title") or cl.get("hook") or video["title"])
@@ -109,8 +116,9 @@ def process_video(video, state, budget):
                 time.sleep(20)
             except Exception as e:
                 print(f"[!] upload failed: {e}", flush=True)
-                if "quotaExceeded" in str(e):
-                    print("[!] YouTube quota hit, ending run", flush=True)
+                msg = str(e).lower()
+                if any(t in msg for t in ("quotaexceeded", "uploadlimitexceeded", "dailylimitexceeded")):
+                    print("[!] YouTube quota/upload limit hit, ending run", flush=True)
                     budget = 0
 
         return budget
@@ -137,6 +145,8 @@ def main():
             "url": force_url,
             "channel": "forced",
         }, state, budget)
+        state["initialized"] = True
+        st.save(state)
         print(f"[done] budget left: {budget}", flush=True)
         return
 
