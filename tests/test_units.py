@@ -106,7 +106,6 @@ class AiTests(unittest.TestCase):
             FakeResp(429, text="rate limit, retry later"),
             FakeResp(200, {"segments": [{"start": 0.0, "end": 2.0, "text": " hello "}]}),
         ]
-        fake_file = SimpleNamespace()
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "a.mp3")
             with open(p, "wb") as f:
@@ -150,6 +149,32 @@ class MediaTests(unittest.TestCase):
         self.assertIn("HELLO WORLD AGAIN", body)
         self.assertNotIn("OUTSIDE CLIP", body)
         self.assertEqual(body.count("-->"), 1)
+
+    def test_cookies_report_counts_and_detects_auth(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cookies.txt")
+            with open(p, "w") as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                f.write(".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tsecret\n")
+                f.write(".youtube.com\tTRUE\t/\tFALSE\t0\tPREF\tlang=en\n")
+            r = media._cookies_report(p)
+        self.assertIn("2 cookies", r)
+        self.assertIn("__Secure-1PSID", r)
+
+    def test_cookies_report_flags_missing_auth(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cookies.txt")
+            with open(p, "w") as f:
+                f.write(".youtube.com\tTRUE\t/\tFALSE\t0\tPREF\tlang=en\n")
+            r = media._cookies_report(p)
+        self.assertIn("NONE", r)
+
+    def test_proxy_comes_from_env_or_config(self):
+        with mock.patch.dict(os.environ, {"YT_PROXY": "http://p:1"}):
+            self.assertEqual(media._proxy(), "http://p:1")
+        env = {k: v for k, v in os.environ.items() if k != "YT_PROXY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(media._proxy(), "")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
     def test_pick_audio_window_clamps_to_duration(self):
@@ -243,6 +268,20 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([v["id"] for v in out], ["long1"])
         state["seen_videos"].append("long1")
         self.assertEqual(self._run(state, backfill=True), [])
+
+    def test_ytdlp_common_uses_proxy_and_cookies(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "cookies.txt"), "w") as f:
+                f.write("x")
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                with mock.patch.dict(os.environ, {"YT_PROXY": "socks5://127.0.0.1:1080"}):
+                    args = monitor._ytdlp_common()
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(args[args.index("--proxy") + 1], "socks5://127.0.0.1:1080")
+        self.assertEqual(args[args.index("--cookies") + 1], "cookies.txt")
 
 
 if __name__ == "__main__":

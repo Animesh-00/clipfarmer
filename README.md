@@ -25,6 +25,7 @@ src/config.py    config.yaml + environment secrets
 | `OPENROUTER_API_KEY` | no | Fallback LLM when Groq is rate-limited (used if `llm.openrouter_models` is set or `llm.openrouter_auto: true`) |
 | `YT_CLIENT_ID`, `YT_CLIENT_SECRET`, `YT_REFRESH_TOKEN` | yes | Uploading to YouTube |
 | `YT_COOKIES` | no | Base64-encoded `cookies.txt` to reduce YouTube bot checks |
+| `YT_PROXY` | no | HTTP/SOCKS proxy URL passed to `yt-dlp`, `ytagent` and monitor lookups |
 
 Missing LLM/Whisper keys do not crash the run: transcription falls back to local
 `faster-whisper` on a 30-second energy-picked window and highlight selection
@@ -46,6 +47,38 @@ export GROQ_API_KEY=... YT_CLIENT_ID=... YT_CLIENT_SECRET=... YT_REFRESH_TOKEN=.
 python -m src.main
 ```
 
+## Troubleshooting: YouTube bot check
+
+Symptom in the Actions log:
+
+```text
+ERROR: [youtube] <id>: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.
+```
+
+GitHub-hosted runners use datacenter IPs that YouTube flags. The PO token provider
+(and `ytagent`) reduce the problem but do not bypass IP-based login checks, so on
+GitHub's machines most player clients still fail. The download step now prints
+diagnostics first: whether `cookies.txt` was found and which auth cookies it holds,
+whether the POT provider is reachable, and whether `YT_PROXY` is set.
+
+Ways to get downloads through, roughly best first:
+
+1. **Fresh account cookies (`YT_COOKIES`)** — export `cookies.txt` in Netscape format
+   from a signed-in YouTube session in a private window, then base64-encode it into
+   the `YT_COOKIES` secret. Session cookies expire and rotate; re-export when the
+   log says `auth: NONE` or downloads start failing again. Prefer a spare account:
+   YouTube can suspend accounts whose cookies are used by automation.
+2. **Residential proxy (`YT_PROXY`)** — set the secret to an HTTP/SOCKS proxy URL.
+   It is passed to `yt-dlp`, `ytagent` and the monitor lookups, and changes the IP
+   YouTube sees, which is usually the actual blocker.
+3. **Self-hosted runner or home machine** — run `python -m src.main` from a home
+   connection, on a schedule or as a self-hosted GitHub Actions runner.
+4. **Third-party fetch API** — a plugin or service that downloads from its own
+   infrastructure.
+
+When every attempt fails the video is skipped for that run and retried next time;
+`state.json` does not mark it as seen.
+
 ## Tests
 
 The test suite mocks YouTube/Groq/upload and uses real `ffmpeg` to verify the
@@ -56,6 +89,7 @@ python -m unittest discover -s tests -t . -v
 ```
 
 `tests/test_units.py` covers SRT formatting, LLM JSON parsing, Whisper retry
-handling, the local highlighter, upload request flow and monitor backfill.
-`tests/test_pipeline.py` runs `process_video` end to end and asserts the
-uploaded file is an H.264 9:16 video with AAC audio of the requested duration.
+handling, the local highlighter, upload request flow, cookie/proxy diagnostics and
+monitor backfill. `tests/test_pipeline.py` runs `process_video` end to end and
+asserts the uploaded file is an H.264 9:16 video with AAC audio of the requested
+duration.
