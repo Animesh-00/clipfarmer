@@ -4,6 +4,7 @@ These fetch the video from someone else's server, so YouTube sees that
 server's IP instead of the GitHub runner's datacenter IP and never asks
 for a sign-in.
 """
+import json
 import os
 import re
 import subprocess
@@ -156,35 +157,128 @@ def download_piped(url, out_dir, instances, max_height=1080, proxy=None, timeout
     raise RuntimeError("all Piped instances failed: " + "; ".join(errs))
 
 
-def download_cobalt(url, out_dir, api_url, api_key="", timeout=40):
-    os.makedirs(out_dir, exist_ok=True)
-    dest = os.path.join(out_dir, "source.mp4")
+DEFAULT_COBALT_INSTANCES = [
+    "https://api.cobalt.liubquanti.click",  # relay of community instances, no JWT
+    "https://api-cobalt.eversiege.network",
+    "https://api.qwkuns.me",
+    "https://apicobalt.mgytr.top",
+    "https://nuko-c.meowing.de",
+    "https://kitty.tame.gg",
+]
+
+COBALT_QUALITIES = ("720", "480", "360")
+
+
+def _cobalt_request(api_url, url, quality, api_key="", timeout=20):
     headers = {"Accept": "application/json", "Content-Type": "application/json", **UA}
     if api_key:
         headers["Authorization"] = f"Api-Key {api_key}"
-    payload = {"url": url, "videoQuality": "720", "downloadMode": "auto"}
-    print(f"[media] third-party: asking Cobalt API {api_url} ...", flush=True)
+    payload = {
+        "url": url,
+        "videoQuality": quality,
+        "youtubeVideoCodec": "h264",
+        "youtubeVideoContainer": "mp4",
+        "downloadMode": "auto",
+        "filenameStyle": "basic",
+    }
     r = requests.post(api_url.rstrip("/") + "/", json=payload,
                       headers=headers, timeout=timeout)
     try:
-        data = r.json()
+        return r.json()
     except ValueError:
         r.raise_for_status()
         raise RuntimeError(f"cobalt: non-JSON response ({r.status_code})")
+
+
+def _cobalt_error_text(data, status_code=None):
+    err = data.get("error") or {}
+    if isinstance(err, dict):
+        code = err.get("code") or data.get("status") or status_code or "?"
+        ctx = err.get("context")
+        if isinstance(ctx, dict):
+            attempts = ctx.get("attempts")
+            ctx = ctx.get("message") or json.dumps(ctx)[:140]
+            if attempts:
+                ctx = f"{ctx} ({'; '.join(str(a) for a in attempts[:3])})"
+        return f"{code}: {str(ctx)[:140]}" if ctx else str(code)
+    return str(err)
+
+
+def _cobalt_stream_url(data):
     status = data.get("status")
     stream_url = data.get("url") or data.get("tunnelUrl")
     if status in ("tunnel", "redirect", "local-processing") and stream_url:
-        _stream(stream_url, dest, label="cobalt")
-    elif status == "picker" and data.get("picker"):
+        return stream_url
+    if status == "picker" and data.get("picker"):
         items = data["picker"]
         item = next((i for i in items if i.get("type") == "video"), items[0])
-        _stream(item["url"], dest, label="cobalt")
-    else:
-        err = data.get("error") or {}
-        detail = " ".join(
-            str(x) for x in (err.get("code"), err.get("context")) if x
-        ) or str(status or r.status_code)
-        raise RuntimeError(f"cobalt error: {detail}")
+        return item.get("url")
+    return None
+
+
+def download_cobalt(url, out_dir, api_url, api_key="", timeout=40):
+    os.makedirs(out_dir, exist_ok=True)
+    dest = os.path.join(out_dir, "source.mp4")
+    print(f"[media] third-party: asking Cobalt API {api_url} ...", flush=True)
+    data = _cobalt_request(api_url, url, "720", api_key=api_key, timeout=timeout)
+    stream_url = _cobalt_stream_url(data)
+    if not stream_url:
+        raise RuntimeError(f"cobalt error: {_cobalt_error_text(data)}")
+    _stream(stream_url, dest, label="cobalt", timeout=120)
     print(f"[media] ✅ third-party (Cobalt) ready "
           f"({os.path.getsize(dest) / 1048576:.1f} MB)", flush=True)
     return dest
+
+
+def download_cobalt_community(url, out_dir, instances=None,
+                              qualities=COBALT_QUALITIES, rounds=3,
+                              timeout=20, delay=1.5):
+    """Try public Cobalt relays/instances with retries and quality fallback.
+
+    Public relays fail often (rate limits, upstream bot checks) but usually
+    answer within a few tries, so each round retries every usable instance.
+    Instances that demand auth are skipped after the first refusal.
+    """
+    instances = list(instances or DEFAULT_COBALT_INSTANCES)
+    os.makedirs(out_dir, exist_ok=True)
+    dest = os.path.join(out_dir, "source.mp4")
+    dead = {}
+    errors = []
+    for rnd in range(1, max(1, rounds) + 1):
+        alive = [b for b in instances if b not in dead]
+        if not alive:
+            break
+        print(f"[media] third-party: Cobalt community round {rnd}/{rounds} "
+              f"({len(alive)} instances, up to {len(qualities)} qualities each)", flush=True)
+        for base in alive:
+            for q in qualities:
+                try:
+                    data = _cobalt_request(base, url, q, timeout=timeout)
+                except Exception as e:
+                    errors.append(f"{base} q={q}: {str(e)[:100]}")
+                    continue
+                stream_url = _cobalt_stream_url(data)
+                if stream_url:
+                    try:
+                        print(f"[media] third-party: Cobalt {base} answered "
+                              f"(q={q}), downloading...", flush=True)
+                        _stream(stream_url, dest, label="cobalt", timeout=120)
+                    except Exception as e:
+                        errors.append(f"{base} q={q}: stream failed {str(e)[:100]}")
+                        continue
+                    print(f"[media] ✅ third-party (Cobalt community) ready "
+                          f"({os.path.getsize(dest) / 1048576:.1f} MB)", flush=True)
+                    return dest
+                err = data.get("error") or {}
+                code = str(err.get("code") if isinstance(err, dict) else err)
+                errors.append(f"{base} q={q}: {_cobalt_error_text(data)}")
+                if "jwt" in code or "auth" in code or "turnstile" in code:
+                    dead[base] = code
+                    break
+                if "youtube.login" in code:
+                    # upstream needs cookies; a different quality on this
+                    # instance won't help in the same round
+                    break
+        if rnd < rounds:
+            time.sleep(delay)
+    raise RuntimeError("cobalt community failed: " + "; ".join(errors[-8:]))

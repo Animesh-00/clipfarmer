@@ -169,6 +169,46 @@ class MediaTests(unittest.TestCase):
             r = media._cookies_report(p)
         self.assertIn("NONE", r)
 
+    def test_cookies_report_lists_missing_login_cookies(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cookies.txt")
+            with open(p, "w") as f:
+                f.write(".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tsecret\n")
+            r = media._cookies_report(p)
+        self.assertIn("__Secure-3PSID", r)
+        self.assertIn("missing:", r)
+        self.assertIn("LOGIN_INFO", r)
+        self.assertIn("SAPISID", r)
+
+    def test_cookies_jar_parses_httponly_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cookies.txt")
+            with open(p, "w") as f:
+                f.write("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tabc\n")
+                f.write(".youtube.com\tTRUE\t/\tFALSE\t0\tPREF\tlang=en\n")
+            jar = media._cookies_jar(p)
+        self.assertEqual(jar, {"__Secure-1PSID": "abc", "PREF": "lang=en"})
+
+    def test_cookies_login_state(self):
+        class Resp:
+            def __init__(self, text, status=200):
+                self.text = text
+                self.status_code = status
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cookies.txt")
+            with open(p, "w") as f:
+                f.write(".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tabc\n")
+            with mock.patch.object(media.requests, "get", return_value=Resp('x "LOGGED_IN":true y')):
+                self.assertTrue(media._cookies_login_state(p))
+            with mock.patch.object(media.requests, "get", return_value=Resp('x "LOGGED_IN":false y')):
+                self.assertFalse(media._cookies_login_state(p))
+            with mock.patch.object(media.requests, "get", return_value=Resp("err", status=429)):
+                self.assertIsNone(media._cookies_login_state(p))
+            empty = os.path.join(d, "empty.txt")
+            open(empty, "w").close()
+            self.assertFalse(media._cookies_login_state(empty))
+
     def test_proxy_comes_from_env_or_config(self):
         with mock.patch.dict(os.environ, {"YT_PROXY": "http://p:1"}):
             self.assertEqual(media._proxy(), "http://p:1")

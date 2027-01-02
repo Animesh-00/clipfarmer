@@ -45,7 +45,49 @@ def _cookies_report(path):
         if len(parts) >= 7:
             names.add(parts[5])
     auth = [n for n in ("__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID", "LOGIN_INFO") if n in names]
-    return f"{len(rows)} cookies; auth: {', '.join(auth) if auth else 'NONE'}"
+    missing = [n for n in ("__Secure-1PSID", "__Secure-3PSID", "SAPISID", "LOGIN_INFO") if n not in names]
+    text = f"{len(rows)} cookies; auth: {', '.join(auth) if auth else 'NONE'}"
+    if missing:
+        text += f"; missing: {', '.join(missing)}"
+    return text
+
+
+def _cookies_jar(path):
+    jar = {}
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 7:
+                    jar[parts[5]] = parts[6]
+    except Exception:
+        return {}
+    return jar
+
+
+def _cookies_login_state(path):
+    """Return True if YouTube says these cookies are signed in, False if not, None if unknown."""
+    jar = _cookies_jar(path)
+    if not jar:
+        return False
+    try:
+        r = requests.get(
+            "https://www.youtube.com/",
+            cookies=jar,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                     "Accept-Language": "en-US,en;q=0.9"},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return None
+        return '"LOGGED_IN":true' in r.text
+    except Exception:
+        return None
 
 def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
     proc = subprocess.Popen(
@@ -155,8 +197,20 @@ def _thirdparty_settings():
         if env_inst
         else list(dl.get("piped_instances") or [])
     )
+    env_cobalt = os.environ.get("COBALT_INSTANCES", "").strip()
+    cobalt_instances = (
+        [s.strip() for s in env_cobalt.split(",") if s.strip()]
+        if env_cobalt
+        else list(dl.get("cobalt_instances") or thirdparty.DEFAULT_COBALT_INSTANCES)
+    )
+    try:
+        rounds = int(dl.get("cobalt_rounds", 3))
+    except (TypeError, ValueError):
+        rounds = 3
     return {
         "instances": instances,
+        "cobalt_instances": cobalt_instances,
+        "cobalt_rounds": max(1, rounds),
         "cobalt_url": (os.environ.get("COBALT_API_URL") or dl.get("cobalt_api_url") or "").strip(),
         "cobalt_key": (os.environ.get("COBALT_API_KEY") or dl.get("cobalt_api_key") or "").strip(),
     }
@@ -173,14 +227,13 @@ def _thirdparty_download(url, out_dir):
         except Exception as e:
             errors.append(f"cobalt: {str(e)[:160]}")
             print(f"[media] ✖ Cobalt failed: {str(e)[:160]}", flush=True)
-    if shutil.which("ytagent"):
+    if s["cobalt_instances"]:
         try:
-            return _ytagent_download(url, out_dir, method="cobalt_community")
+            return thirdparty.download_cobalt_community(
+                url, out_dir, s["cobalt_instances"], rounds=s["cobalt_rounds"])
         except Exception as e:
-            errors.append(f"cobalt_community: {str(e)[:160]}")
-            print(f"[media] ✖ ytagent cobalt_community failed: {str(e)[:160]}", flush=True)
-    else:
-        print("[media] ⚠️ ytagent not on PATH — skipping cobalt_community source", flush=True)
+            errors.append(f"cobalt_community: {str(e)[:200]}")
+            print(f"[media] ✖ Cobalt community failed: {str(e)[:200]}", flush=True)
     if s["instances"]:
         try:
             return thirdparty.download_piped(url, out_dir, s["instances"],
@@ -252,6 +305,14 @@ def _ytdlp_download(url, out_dir, allow_thirdparty_fallback=False):
     cookie_file = _cookies_file()
     if cookie_file:
         print(f"[media] cookies: {cookie_file} ({_cookies_report(cookie_file)})", flush=True)
+        logged_in = _cookies_login_state(cookie_file)
+        if logged_in is True:
+            print("[media] cookie login check: signed in", flush=True)
+        elif logged_in is False:
+            print("[media] ⚠️ cookie login check: NOT signed in — cookies.txt is expired or incomplete "
+                  "(missing LOGIN_INFO/SAPISID/__Secure-1PSID); re-export from a signed-in YouTube session", flush=True)
+        else:
+            print("[media] cookie login check: could not verify (network/blocked)", flush=True)
         base += ["--cookies", cookie_file]
     else:
         print("[media] ⚠️ no cookies.txt — datacenter IPs usually fail YouTube's bot check without account cookies (YT_COOKIES secret)", flush=True)
