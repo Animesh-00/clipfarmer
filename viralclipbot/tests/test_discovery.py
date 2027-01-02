@@ -81,7 +81,13 @@ class FakeClient:
         self.videos_calls = []
 
     def search_video_ids(
-        self, query, max_results=20, published_after=None, order="viewCount", video_license=None
+        self,
+        query,
+        max_results=20,
+        published_after=None,
+        order="viewCount",
+        video_license=None,
+        video_duration=None,
     ):
         self.search_calls.append(
             {
@@ -90,6 +96,7 @@ class FakeClient:
                 "published_after": published_after,
                 "order": order,
                 "video_license": video_license,
+                "video_duration": video_duration,
             }
         )
         return list(self.ids[:max_results])
@@ -394,6 +401,49 @@ def test_resolve_license_filter_precedence():
         discovery.resolve_license_filter(Settings(), explicit="bogus")
 
 
+def test_discover_videos_defaults_to_medium_duration_filter():
+    client = FakeClient([])
+    discovery.discover_videos("money", client, Settings(), max_videos=5, now=NOW)
+    assert client.search_calls[0]["video_duration"] == "medium"
+
+
+def test_discover_videos_duration_filter_override_and_settings():
+    client = FakeClient([])
+    discovery.discover_videos(
+        "money", client, Settings(), max_videos=5, duration_filter="long", now=NOW
+    )
+    assert client.search_calls[0]["video_duration"] == "long"
+
+    client = FakeClient([])
+    discovery.discover_videos(
+        "money", client, Settings(search_duration="any"), max_videos=5, now=NOW
+    )
+    assert client.search_calls[0]["video_duration"] == "any"
+
+    client = FakeClient([])
+    discovery.discover_videos(
+        "money", client, Settings(), max_videos=5, include_shorts=True, now=NOW
+    )
+    assert client.search_calls[0]["video_duration"] == "any"
+
+
+def test_resolve_duration_filter_auto_and_precedence():
+    assert discovery.resolve_duration_filter(Settings()) == "medium"
+    assert discovery.resolve_duration_filter(Settings(), explicit="long") == "long"
+    assert discovery.resolve_duration_filter(Settings(), explicit="any") == "any"
+    assert discovery.resolve_duration_filter(Settings(search_duration="short")) == "short"
+    assert (
+        discovery.resolve_duration_filter(Settings(search_duration="short"), explicit="long")
+        == "long"
+    )
+    assert discovery.resolve_duration_filter(Settings(), include_shorts=True) == "any"
+    assert discovery.resolve_duration_filter(Settings(), min_duration=60, max_duration=200) == "short"
+    assert discovery.resolve_duration_filter(Settings(), min_duration=1300, max_duration=3600) == "long"
+    assert discovery.resolve_duration_filter(Settings(), min_duration=60, max_duration=3600) == "any"
+    with pytest.raises(ValueError):
+        discovery.resolve_duration_filter(Settings(), explicit="bogus")
+
+
 # ---------------------------------------------------------------------------
 # Payload save/load
 # ---------------------------------------------------------------------------
@@ -560,6 +610,35 @@ def test_client_search_license_filter_param_and_cache_key(tmp_path):
 
     with pytest.raises(ValueError):
         client.search_video_ids("money", max_results=2, video_license="bogus")
+
+
+def test_client_search_duration_filter_param_and_cache_key(tmp_path):
+    seen = []
+
+    def handler(**params):
+        seen.append(dict(params))
+        return {"items": [{"id": {"videoId": "m1"}}]}
+
+    client, _ = make_client(tmp_path, FakeService(search_handler=handler))
+    assert client.search_video_ids("money", max_results=2, video_duration="medium") == ["m1"]
+    assert seen[0]["videoDuration"] == "medium"
+
+    # Same duration -> disk cache hit, no new API call.
+    assert client.search_video_ids("money", max_results=2, video_duration="medium") == ["m1"]
+    assert len(seen) == 1
+
+    # A different duration is a different cache key and sends its own filter.
+    client.search_video_ids("money", max_results=2, video_duration="long")
+    assert len(seen) == 2
+    assert seen[1]["videoDuration"] == "long"
+
+    # "any" drops the API filter.
+    client.search_video_ids("money", max_results=2, video_duration="any")
+    assert len(seen) == 3
+    assert "videoDuration" not in seen[2]
+
+    with pytest.raises(ValueError):
+        client.search_video_ids("money", max_results=2, video_duration="bogus")
 
 
 def test_client_get_videos_chunks_and_caches(tmp_path):
