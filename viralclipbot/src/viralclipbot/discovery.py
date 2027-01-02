@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import utils
-from .config import LICENSE_FILTERS, Settings, normalize_license_filter
+from .config import (
+    LICENSE_FILTERS,
+    Settings,
+    normalize_duration_filter,
+    normalize_license_filter,
+)
 
 # ---------------------------------------------------------------------------
 # Viral score weights
@@ -460,6 +465,47 @@ def resolve_license_filter(
     return value
 
 
+def resolve_duration_filter(
+    settings: Settings,
+    *,
+    explicit: str | None = None,
+    min_duration: float = 60.0,
+    max_duration: float | None = None,
+    include_shorts: bool = False,
+) -> str:
+    """Pick the YouTube search duration filter ("any" | "short" | "medium" | "long").
+
+    Precedence:
+      1. explicit value (CLI --video-duration)
+      2. SEARCH_DURATION from settings
+      3. auto: match the duration window so the search itself only returns
+         videos that can pass the duration filter — "medium" (4-20 min) for
+         the default 60s-1200s window, "short" when the window is under
+         4 minutes, "long" when it starts above 20 minutes, and "any" when
+         Shorts are explicitly included or the window spans buckets.
+    """
+    value = normalize_duration_filter(explicit) or normalize_duration_filter(
+        getattr(settings, "search_duration", "")
+    )
+    if value:
+        return value
+    max_d = (
+        float(max_duration)
+        if max_duration is not None
+        else float(getattr(settings, "max_source_duration_sec", 1200))
+    )
+    min_d = float(min_duration or 0.0)
+    if include_shorts:
+        return "any"
+    if max_d <= 240:
+        return "short"
+    if min_d > 1200:
+        return "long"
+    if max_d <= 1200:
+        return "medium"
+    return "any"
+
+
 def discover_videos(
     query: str,
     client: Any,
@@ -472,17 +518,22 @@ def discover_videos(
     order: str = "viewCount",
     include_shorts: bool | None = None,
     license_filter: str | None = None,
+    duration_filter: str | None = None,
     now: datetime | None = None,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Search YouTube and return (ranked_candidates, skipped).
 
     `client` needs `search_video_ids(query, max_results, published_after=...,
-    order=..., video_license=...)` and `get_videos(ids)`. YouTubeClient
-    implements this; tests can pass a fake.
+    order=..., video_license=..., video_duration=...)` and `get_videos(ids)`.
+    YouTubeClient implements this; tests can pass a fake.
 
     `license_filter` is passed to the API's `videoLicense` parameter. When
     None, `resolve_license_filter(settings)` decides (Creative Commons by
     default).
+
+    `duration_filter` is passed to the API's `videoDuration` parameter. When
+    None, `resolve_duration_filter(settings, ...)` decides from the duration
+    window (long-form "medium" 4-20 min by default).
 
     A slightly larger search pool (up to 2x, capped at 50 per API call) is
     fetched so filtering still leaves up to `max_videos` candidates.
@@ -499,6 +550,13 @@ def discover_videos(
     if include_shorts is None:
         include_shorts = settings.include_shorts
     license_filter = resolve_license_filter(settings, explicit=license_filter)
+    duration_filter = resolve_duration_filter(
+        settings,
+        explicit=duration_filter,
+        min_duration=min_duration,
+        max_duration=max_duration,
+        include_shorts=bool(include_shorts),
+    )
 
     published_after_rfc = _published_after_rfc3339(published_after, now)
     pool_size = min(50, max_videos * 2)
@@ -510,6 +568,7 @@ def discover_videos(
             published_after=published_after_rfc,
             order=order,
             video_license=license_filter,
+            video_duration=duration_filter,
         )
     )
     if not video_ids:
