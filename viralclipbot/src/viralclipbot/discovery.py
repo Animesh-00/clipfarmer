@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import utils
-from .config import Settings
+from .config import LICENSE_FILTERS, Settings, normalize_license_filter
 
 # ---------------------------------------------------------------------------
 # Viral score weights
@@ -428,6 +428,38 @@ def _published_after_rfc3339(
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def resolve_license_filter(
+    settings: Settings,
+    *,
+    explicit: str | None = None,
+    user_confirmed: bool = False,
+) -> str:
+    """Pick the YouTube search license filter ("any" | "creativeCommon" | "youtube").
+
+    Precedence:
+      1. explicit value (CLI --license)
+      2. SEARCH_LICENSE from settings
+      3. auto: "any" when the user confirmed rights or has allowlisted
+         channels; otherwise "creativeCommon" when ALLOW_CREATIVE_COMMONS is
+         enabled (the default). Standard-license videos are blocked by the
+         rights gate anyway, so searching only Creative Commons content is
+         what actually yields permitted, clippable candidates.
+    """
+    value = normalize_license_filter(explicit) or normalize_license_filter(
+        getattr(settings, "search_license", "")
+    )
+    if not value:
+        if user_confirmed or getattr(settings, "allowed_channel_ids", frozenset()):
+            value = "any"
+        elif bool(getattr(settings, "allow_creative_commons", True)):
+            value = "creativeCommon"
+        else:
+            value = "any"
+    if value not in LICENSE_FILTERS:  # pragma: no cover - normalize guarantees this
+        raise ValueError(f"unsupported license filter: {value!r}")
+    return value
+
+
 def discover_videos(
     query: str,
     client: Any,
@@ -439,12 +471,18 @@ def discover_videos(
     max_duration: float | None = None,
     order: str = "viewCount",
     include_shorts: bool | None = None,
+    license_filter: str | None = None,
     now: datetime | None = None,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Search YouTube and return (ranked_candidates, skipped).
 
-    `client` needs `search_video_ids(query, max_results, published_after=..., order=...)`
-    and `get_videos(ids)`. YouTubeClient implements this; tests can pass a fake.
+    `client` needs `search_video_ids(query, max_results, published_after=...,
+    order=..., video_license=...)` and `get_videos(ids)`. YouTubeClient
+    implements this; tests can pass a fake.
+
+    `license_filter` is passed to the API's `videoLicense` parameter. When
+    None, `resolve_license_filter(settings)` decides (Creative Commons by
+    default).
 
     A slightly larger search pool (up to 2x, capped at 50 per API call) is
     fetched so filtering still leaves up to `max_videos` candidates.
@@ -460,6 +498,7 @@ def discover_videos(
         max_duration = float(settings.max_source_duration_sec)
     if include_shorts is None:
         include_shorts = settings.include_shorts
+    license_filter = resolve_license_filter(settings, explicit=license_filter)
 
     published_after_rfc = _published_after_rfc3339(published_after, now)
     pool_size = min(50, max_videos * 2)
@@ -470,6 +509,7 @@ def discover_videos(
             max_results=pool_size,
             published_after=published_after_rfc,
             order=order,
+            video_license=license_filter,
         )
     )
     if not video_ids:
