@@ -1,19 +1,40 @@
-import json, subprocess, feedparser
+import json, os, subprocess, feedparser
 from .state import mark_video
 
 RSS = "https://www.youtube.com/feeds/videos.xml?channel_id={cid}"
 CHANNEL_ID = "https://www.youtube.com/@{handle}"
 VIDEOS_TAB = "https://www.youtube.com/@{handle}/videos"
+POT_URL = "http://127.0.0.1:4416"
+
+
+def _ytdlp_common():
+    args = ["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_URL}"]
+    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+        args += ["--cookies", "cookies.txt"]
+    return args
+
+
+def _ytdlp_json(extra, timeout=180):
+    cmd = ["yt-dlp", "-J", "--no-warnings"] + _ytdlp_common() + extra
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "yt-dlp failed")[-300:])
+    return json.loads(r.stdout)
+
 
 def _channel_id(handle):
-    r = subprocess.run(
-        ["yt-dlp", "-J", "--no-warnings", "--flat-playlist", "--playlist-items", "1",
-         CHANNEL_ID.format(handle=handle)],
-        capture_output=True, text=True, timeout=180,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f"channel lookup failed for {handle}: {r.stderr[-300:]}")
-    return json.loads(r.stdout)["channel_id"]
+    try:
+        data = _ytdlp_json([
+            "--flat-playlist", "--playlist-items", "1",
+            CHANNEL_ID.format(handle=handle),
+        ])
+    except Exception as e:
+        raise RuntimeError(f"channel lookup failed for {handle}: {e}")
+    cid = data.get("channel_id")
+    if not cid:
+        raise RuntimeError(f"channel lookup for {handle} returned no channel_id")
+    return cid
+
 
 def _is_short(link, title, duration=None):
     if "/shorts/" in (link or ""):
@@ -24,16 +45,16 @@ def _is_short(link, title, duration=None):
         return True
     return False
 
+
 def _videos_tab_entries(handle, limit=10):
     """Fallback: yt-dlp on /@handle/videos gives long-form uploads directly (no Shorts tab)."""
-    r = subprocess.run(
-        ["yt-dlp", "-J", "--no-warnings", "--flat-playlist",
-         "--playlist-end", str(limit), VIDEOS_TAB.format(handle=handle)],
-        capture_output=True, text=True, timeout=180,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f"videos tab failed for {handle}: {r.stderr[-300:]}")
-    data = json.loads(r.stdout)
+    try:
+        data = _ytdlp_json([
+            "--flat-playlist", "--playlist-end", str(limit),
+            VIDEOS_TAB.format(handle=handle),
+        ])
+    except Exception as e:
+        raise RuntimeError(f"videos tab failed for {handle}: {e}")
     out = []
     for e in data.get("entries", []):
         vid = e.get("id")
@@ -49,6 +70,7 @@ def _videos_tab_entries(handle, limit=10):
         })
     return out
 
+
 def new_videos(handle, state, backfill=False):
     cid = _channel_id(handle)
     feed = feedparser.parse(RSS.format(cid=cid))
@@ -57,7 +79,9 @@ def new_videos(handle, state, backfill=False):
 
     out = []
     for e in entries:
-        vid = e.yt_videoid
+        vid = getattr(e, "yt_videoid", None)
+        if not vid:
+            continue
         link = getattr(e, "link", "") or ""
         title = getattr(e, "title", "") or ""
 
@@ -99,19 +123,24 @@ def new_videos(handle, state, backfill=False):
         except Exception as ex:
             print(f"[monitor] /videos tab fallback error: {ex}", flush=True)
 
+    if out and not state.get("initialized") and not backfill:
+        print(
+            f"[monitor] {handle}: first run with first_run_backfill=false — "
+            f"marking {len(out)} existing video(s) as seen without processing",
+            flush=True,
+        )
+        for v in out:
+            mark_video(state, v["id"])
+        return []
+
     print(f"[monitor] {handle}: returning {len(out)} new long-form video(s)", flush=True)
     return out
 
+
 def live_video_id(handle):
     url = f"https://www.youtube.com/@{handle}/live"
-    r = subprocess.run(
-        ["yt-dlp", "-J", "--no-warnings", url],
-        capture_output=True, text=True, timeout=180,
-    )
-    if r.returncode != 0:
-        return None
     try:
-        d = json.loads(r.stdout)
+        d = _ytdlp_json([url])
     except Exception:
         return None
     return d.get("id") if d.get("is_live") else None

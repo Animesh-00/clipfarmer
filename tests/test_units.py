@@ -1,0 +1,249 @@
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from src import ai, media, monitor, upload
+
+
+class FakeResp:
+    def __init__(self, status_code=200, json_data=None, headers=None, text=""):
+        self.status_code = status_code
+        self._json = json_data if json_data is not None else {}
+        self.headers = headers or {}
+        self.text = text or ""
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 300
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status_code}: {self.text}")
+
+    def json(self):
+        return self._json
+
+
+class AiTests(unittest.TestCase):
+    def setUp(self):
+        ai._GROQ_LLM_DEAD = False
+        ai._GROQ_WHISPER_DEAD = False
+
+    def test_json_from_plain_fenced_and_noisy(self):
+        self.assertEqual(ai._json_from('{"clips": []}'), {"clips": []})
+        self.assertEqual(ai._json_from('```json\n{"clips": [1]}\n```'), {"clips": [1]})
+        noisy = 'Sure! Here you go: {"clips": [{"start": 1, "end": 2, "score": 8}]} hope that helps'
+        self.assertEqual(ai._json_from(noisy)["clips"][0]["score"], 8)
+        with self.assertRaises(ValueError):
+            ai._json_from("not json at all")
+
+    def test_pick_from_window_filters_bad_clips(self):
+        payload = {"clips": [
+            {"start": -5, "end": 20, "score": "8.5", "title": "ok"},
+            {"start": 0, "end": 10, "score": 9, "title": "too short"},
+            {"start": 0, "end": 999, "score": 9, "title": "too long"},
+            {"start": 0, "end": 25, "score": 4, "title": "low score"},
+            {"start": "x", "end": 25, "score": 9, "title": "bad start"},
+        ]}
+        with mock.patch.object(ai, "llm", return_value=json.dumps(payload)):
+            good = ai._pick_from_window([{"start": 0, "end": 1, "text": "hi"}], "t", 18, 58, 2)
+        self.assertEqual([c["title"] for c in good], ["ok"])
+        self.assertEqual(good[0]["start"], 0.0)
+        self.assertEqual(good[0]["end"], 20.0)
+
+    def test_local_fallback_does_not_crash_on_tail_transcript(self):
+        # Transcript ends mid-sentence: the old code indexed segments[len(segments)].
+        segs = [
+            {"start": i * 3.0, "end": i * 3.0 + 2.8, "text": f"segment {i} it was crazy"}
+            for i in range(30)
+        ]
+        clips = ai._local_fallback_highlights(segs, "Test video", 18, 58, 2)
+        self.assertTrue(clips)
+        for cl in clips:
+            self.assertGreaterEqual(cl["end"] - cl["start"], 18)
+            self.assertLessEqual(cl["end"] - cl["start"], 58)
+            self.assertLessEqual(cl["end"], segs[-1]["end"])
+
+    def test_pick_highlights_uses_local_heuristic_when_llm_fails(self):
+        segs = [
+            {"start": i * 3.0, "end": i * 3.0 + 2.8, "text": f"this is insane moment {i}!"}
+            for i in range(25)
+        ]
+        with mock.patch.object(ai, "llm", side_effect=RuntimeError("groq down")):
+            clips = ai.pick_highlights(segs, "Test video", 18, 58, 2)
+        self.assertTrue(1 <= len(clips) <= 2)
+
+    def test_llm_falls_back_to_openrouter_when_configured(self):
+        calls = []
+
+        def fake_post(url, headers=None, timeout=None, json=None):
+            calls.append((url, headers))
+            if "groq" in url:
+                return FakeResp(429, text="tokens per day limit reached")
+            return FakeResp(200, {"choices": [{"message": {"content": '{"clips": []}'}}]})
+
+        cfg_patch = {"llm": {
+            "groq_model": "groq-x",
+            "groq_fallback_models": [],
+            "openrouter_models": [],
+            "openrouter_auto": True,
+        }}
+        with mock.patch.object(ai, "CFG", cfg_patch), \
+             mock.patch.object(ai, "ORKEY", "or-key"), \
+             mock.patch.object(ai.requests, "post", side_effect=fake_post):
+            out = ai.llm("sys", "user")
+        self.assertEqual(out, '{"clips": []}')
+        self.assertTrue(ai._GROQ_LLM_DEAD)
+        self.assertEqual(calls[-1][0], ai.OR_URL)
+        self.assertEqual(calls[-1][1]["Authorization"], "Bearer or-key")
+
+    def test_transcribe_retries_rate_limit_then_succeeds(self):
+        responses = [
+            FakeResp(429, text="rate limit, retry later"),
+            FakeResp(200, {"segments": [{"start": 0.0, "end": 2.0, "text": " hello "}]}),
+        ]
+        fake_file = SimpleNamespace()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.mp3")
+            with open(p, "wb") as f:
+                f.write(b"x")
+            with mock.patch.object(ai.requests, "post", side_effect=responses), \
+                 mock.patch.object(ai.time, "sleep", lambda *_: None):
+                segs = ai.transcribe([{"path": p, "start": 10.0}])
+        self.assertEqual(segs, [{"start": 10.0, "end": 12.0, "text": "hello"}])
+
+    def test_transcribe_raises_after_persistent_429(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.mp3")
+            with open(p, "wb") as f:
+                f.write(b"x")
+            with mock.patch.object(ai.requests, "post",
+                                   return_value=FakeResp(429, text="rate limited")), \
+                 mock.patch.object(ai.time, "sleep", lambda *_: None):
+                with self.assertRaises(RuntimeError):
+                    ai.transcribe([{"path": p, "start": 0.0}])
+
+
+class MediaTests(unittest.TestCase):
+    def test_srt_time_format_and_rollover(self):
+        self.assertEqual(media._fmt(0), "00:00:00,000")
+        self.assertEqual(media._fmt(59.9999), "00:01:00,000")
+        self.assertEqual(media._fmt(3661.5), "01:01:01,500")
+        self.assertEqual(media._fmt(-1), "00:00:00,000")
+
+    def test_write_srt_skips_empty_and_outside_segments(self):
+        segs = [
+            {"start": 100.0, "end": 102.0, "text": "hello world again"},
+            {"start": 102.0, "end": 103.0, "text": "   "},
+            {"start": 120.0, "end": 122.0, "text": "outside clip"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "sub.srt")
+            media.write_srt(segs, 100.0, 104.0, p)
+            with open(p) as f:
+                body = f.read()
+        self.assertIn("00:00:00,000 --> ", body)
+        self.assertIn("HELLO WORLD AGAIN", body)
+        self.assertNotIn("OUTSIDE CLIP", body)
+        self.assertEqual(body.count("-->"), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_pick_audio_window_clamps_to_duration(self):
+        # 32s of tone; window must stay inside the file.
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src.wav")
+            import subprocess
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-y", "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=32", src,
+            ], check=True, capture_output=True)
+            start, end = media.pick_audio_window(src, d, 18, 58)
+        self.assertGreaterEqual(start, 0.0)
+        self.assertLessEqual(end, 32.001)
+        self.assertGreater(end, start)
+
+
+class UploadTests(unittest.TestCase):
+    def _run_upload(self, init_resp, put_resp=None):
+        put_resp = put_resp or FakeResp(200, {"id": "VID123"})
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "clip.mp4")
+            with open(p, "wb") as f:
+                f.write(b"0123456789")
+            with mock.patch.dict(os.environ, {
+                "YT_CLIENT_ID": "cid", "YT_CLIENT_SECRET": "sec", "YT_REFRESH_TOKEN": "ref",
+            }), \
+                 mock.patch.object(upload.requests, "post",
+                                   side_effect=[FakeResp(200, {"access_token": "tok"}), init_resp]) as post, \
+                 mock.patch.object(upload.requests, "put", return_value=put_resp) as put:
+                result = upload.upload(p, "T" * 150, "D" * 6000)
+        return result, post, put
+
+    def test_upload_flow_success(self):
+        init = FakeResp(200, {}, headers={"Location": "https://upload.example/session"})
+        result, post, put = self._run_upload(init)
+        self.assertEqual(result, "VID123")
+        init_call = post.call_args_list[1]
+        self.assertEqual(init_call.kwargs["headers"]["X-Upload-Content-Length"], "10")
+        self.assertEqual(len(init_call.kwargs["json"]["snippet"]["title"]), 100)
+        self.assertEqual(len(init_call.kwargs["json"]["snippet"]["description"]), 4900)
+        put_kwargs = put.call_args.kwargs
+        self.assertEqual(put.call_args.args[0], "https://upload.example/session")
+        self.assertEqual(put_kwargs["headers"]["Content-Length"], "10")
+        self.assertEqual(put_kwargs["headers"]["Content-Type"], "video/mp4")
+
+    def test_quota_exceeded_is_reported(self):
+        init = FakeResp(403, text='{"error": {"errors": [{"reason": "quotaExceeded"}]}}')
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_upload(init)
+        self.assertIn("quotaExceeded", str(ctx.exception))
+
+    def test_upload_limit_exceeded_is_reported(self):
+        init = FakeResp(400, text='{"error": {"errors": [{"reason": "uploadLimitExceeded"}]}}')
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_upload(init)
+        self.assertIn("uploadLimitExceeded", str(ctx.exception))
+
+
+class MonitorTests(unittest.TestCase):
+    def _entries(self):
+        return [
+            SimpleNamespace(yt_videoid="long1", link="https://www.youtube.com/watch?v=long1",
+                            title="A long form video"),
+            SimpleNamespace(yt_videoid="short1", link="https://www.youtube.com/shorts/short1",
+                            title="A short"),
+        ]
+
+    def _run(self, state, backfill):
+        with mock.patch.object(monitor, "_channel_id", return_value="UC123"), \
+             mock.patch.object(monitor.feedparser, "parse",
+                               return_value=SimpleNamespace(entries=self._entries())):
+            return monitor.new_videos("chan", state, backfill=backfill)
+
+    def test_first_run_without_backfill_marks_seen_and_skips(self):
+        state = {"seen_videos": [], "uploaded_clips": [], "initialized": False}
+        out = self._run(state, backfill=False)
+        self.assertEqual(out, [])
+        self.assertIn("long1", state["seen_videos"])
+        self.assertIn("short1", state["seen_videos"])
+
+    def test_first_run_with_backfill_returns_videos(self):
+        state = {"seen_videos": [], "uploaded_clips": [], "initialized": False}
+        out = self._run(state, backfill=True)
+        self.assertEqual([v["id"] for v in out], ["long1"])
+        self.assertIn("short1", state["seen_videos"])
+
+    def test_initialized_state_returns_new_videos_only_once(self):
+        state = {"seen_videos": [], "uploaded_clips": [], "initialized": True}
+        out = self._run(state, backfill=True)
+        self.assertEqual([v["id"] for v in out], ["long1"])
+        state["seen_videos"].append("long1")
+        self.assertEqual(self._run(state, backfill=True), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

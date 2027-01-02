@@ -85,6 +85,22 @@ def llm(system, user):
                 if _GROQ_LLM_DEAD:
                     break
 
+    or_models = [m for m in (CFG["llm"].get("openrouter_models") or []) if m]
+    if not or_models and CFG["llm"].get("openrouter_auto"):
+        or_models = ["openrouter/auto"]
+    if ORKEY and or_models:
+        for model in or_models:
+            try:
+                print(f"[ai] OpenRouter LLM: {model}", flush=True)
+                headers = {
+                    "Authorization": f"Bearer {ORKEY}",
+                    "X-Title": "ClipFarmer",
+                }
+                return _chat(OR_URL, headers, model, system, user)
+            except Exception as e:
+                print(f"[ai] OpenRouter LLM failed ({model}): {e}", flush=True)
+                errors.append(f"openrouter/{model}: {e}")
+
     raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
 def transcribe(chunks):
@@ -126,6 +142,11 @@ def transcribe(chunks):
             if not r.ok:
                 raise RuntimeError(f"whisper {r.status_code}: {r.text[:260]}")
             break
+
+        if r is None or not r.ok:
+            status = r.status_code if r is not None else "no response"
+            body = r.text[:260] if r is not None else ""
+            raise RuntimeError(f"whisper {status}: {body}")
 
         data = r.json()
         for s in data.get("segments", []):
@@ -206,8 +227,8 @@ If nothing qualifies: {{"clips": []}}."""
     good = []
     for cl in clips:
         try:
-            score = int(cl.get("score", 0))
-            start = float(cl["start"])
+            score = int(float(cl.get("score", 0)))
+            start = max(0.0, float(cl["start"]))
             end = float(cl["end"])
             if score < 7:
                 continue
@@ -234,6 +255,7 @@ def _local_fallback_highlights(segments, source_title, min_s, max_s, n):
         if start < min(10, total_dur * 0.05):
             continue
         text_parts = []
+        end = start
         j = i
         while j < len(segments):
             end = segments[j]["end"]
@@ -244,7 +266,6 @@ def _local_fallback_highlights(segments, source_title, min_s, max_s, n):
             if dur >= max_s:
                 break
             j += 1
-        end = segments[j]["end"]
         dur = end - start
         if dur < min_s or dur > max_s:
             continue

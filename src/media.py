@@ -49,6 +49,10 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
             tail.pop(0)
         last_line_time = time.time()
 
+        if time.time() - start > timeout:
+            proc.kill()
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
         if line.startswith("[download]") and "%" in line and "of" in line:
             try:
                 parts = line.replace("[download]", "").strip().split()
@@ -70,6 +74,9 @@ def _run_streaming(cmd, timeout=1800, label="yt-dlp"):
 
     while proc.poll() is None:
         time.sleep(2)
+        if time.time() - start > timeout:
+            proc.kill()
+            raise subprocess.TimeoutExpired(cmd, timeout)
         if time.time() - last_line_time > 10:
             print(f"[media] … still working ({label}, {time.time() - start:.0f}s)", flush=True)
             last_line_time = time.time()
@@ -222,7 +229,8 @@ def pick_audio_window(video_path, work_dir, min_s=20, max_s=42):
     start_min = min(12, int(total_dur * 0.1))
     start_max = max(start_min, int(total_dur) - win_s - 12)
     if start_max <= start_min:
-        return start_min, start_min + win_s
+        start = max(0.0, min(float(start_min), total_dur - win_s))
+        return start, start + win_s
 
     best_score = -1.0
     best_start = start_min
@@ -241,9 +249,11 @@ def pick_audio_window(video_path, work_dir, min_s=20, max_s=42):
     return float(best_start), float(best_start + win_s)
 
 def _fmt(t):
-    h, rem = divmod(t, 3600)
-    m, s = divmod(rem, 60)
-    return f"{int(h):02d}:{int(m):02d}:{s:06.3f}".replace(".", ",")
+    ms = int(round(max(t, 0.0) * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 def _chunk_words(text, words_per_cue=3):
     words = text.split()
@@ -261,7 +271,7 @@ def write_srt(segments, clip_start, clip_end, path):
     lines, idx = [], 1
     for seg in segments:
         s, e = max(seg["start"], clip_start), min(seg["end"], clip_end)
-        if e - s < 0.05:
+        if e - s < 0.05 or not (seg.get("text") or "").strip():
             continue
         chunks = _chunk_words(seg["text"], words_per_cue=3)
         step = (e - s) / len(chunks)
@@ -387,6 +397,10 @@ def make_clip(src, start, end, out_path, srt_path=None):
     else:
         audio_args = ["-map", "0:a?"]
 
+    # Any -map disables ffmpeg's automatic stream selection, so the video
+    # stream has to be mapped explicitly or the render is audio-only.
+    audio_args = ["-map", "0:v:0?"] + audio_args
+
     cmd += ["-t", f"{dur:.3f}", "-vf", vf] + audio_args + [
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-profile:v", "high", "-level", "4.2",
@@ -419,6 +433,8 @@ def make_clip(src, start, end, out_path, srt_path=None):
 
     stderr = proc.stderr.read()
     proc.wait()
+    proc.stdout.close()
+    proc.stderr.close()
     if proc.returncode != 0:
         print("[media] ⚠️ main render failed, using simple guaranteed fallback...", flush=True)
         print(f"[media] stderr tail:\n{stderr[-1200:]}", flush=True)
