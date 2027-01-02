@@ -317,6 +317,7 @@ def download_cobalt_community(url, out_dir, instances=None,
     os.makedirs(out_dir, exist_ok=True)
     dest = os.path.join(out_dir, "source.mp4")
     dead = {}
+    fails = {}
     errors = []
     quota = {}      # host -> epoch when its rate-limit window resets
     waited = 0.0    # seconds spent waiting for rate limits so far
@@ -344,6 +345,13 @@ def download_cobalt_community(url, out_dir, instances=None,
                 msg = str(e)[:100]
                 errors.append(f"{base} q={q}: {msg}")
                 print(f"[media] ✖ Cobalt {base} q={q}: {msg}", flush=True)
+                # blocked by Cloudflare (403) or gone (404/410) will not fix
+                # itself in the next round — drop the host right away
+                code = str(meta.get("status") or "")
+                low = msg.lower()
+                if code in ("403", "404", "410") or "forbidden" in low \
+                        or "not found" in low or "cloudflare" in low:
+                    dead[base] = code or msg
                 continue
             _note_quota(quota, host, meta.get("headers"), meta.get("status"))
             stream_url = _cobalt_stream_url(data)
@@ -377,6 +385,11 @@ def download_cobalt_community(url, out_dir, instances=None,
                 msg = f"tunnel failed {str(e)[:110]}"
                 errors.append(f"{base} q={q}: {msg}")
                 print(f"[media] ✖ Cobalt {base} q={q}: {msg}", flush=True)
+                # a relay whose tunnels come back empty/garbage twice is
+                # broken upstream — stop burning rounds and rate-limit waits
+                fails[base] = fails.get(base, 0) + 1
+                if fails[base] >= 2:
+                    dead[base] = "tunnel empty"
                 try:
                     os.remove(dest)
                 except OSError:
