@@ -1,4 +1,4 @@
-import json, os, subprocess, feedparser
+import json, os, random, subprocess, feedparser
 from .state import mark_video
 
 RSS = "https://www.youtube.com/feeds/videos.xml?channel_id={cid}"
@@ -74,7 +74,18 @@ def _videos_tab_entries(handle, limit=10):
     return out
 
 
-def new_videos(handle, state, backfill=False):
+def random_long_video(handle, limit=30):
+    """Pick one random long-form upload from the channel (content-farm mode)."""
+    pool = [e for e in _videos_tab_entries(handle, limit=limit)
+            if not _is_short(e["url"], e["title"], e.get("duration"))]
+    if not pool:
+        return None
+    pick = random.choice(pool)
+    print(f"[monitor] random pick from {handle}: {pick['title']} ({pick['id']})", flush=True)
+    return pick
+
+
+def new_videos(handle, state, backfill=False, randomize=False):
     cid = _channel_id(handle)
     feed = feedparser.parse(RSS.format(cid=cid))
     entries = feed.entries or []
@@ -136,6 +147,8 @@ def new_videos(handle, state, backfill=False):
             mark_video(state, v["id"])
         return []
 
+    if randomize and len(out) > 1:
+        random.shuffle(out)
     print(f"[monitor] {handle}: returning {len(out)} new long-form video(s)", flush=True)
     return out
 

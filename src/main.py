@@ -32,13 +32,21 @@ def process_video(video, state, budget):
         segs = []
         clips = []
 
+        chunks = []
         try:
             chunks = media.extract_audio_chunks(src, work)
-            if chunks:
+            if chunks and ai.GROQ:
                 segs = ai.transcribe(chunks)
+            elif chunks:
+                print("[!] no GROQ_API_KEY — transcribing locally with faster-whisper", flush=True)
+                segs = ai.transcribe_local(chunks)
         except Exception as e:
-            print(f"[!] Groq Whisper unavailable ({e}) — using local fallback", flush=True)
-            segs = []
+            print(f"[!] Groq Whisper unavailable ({e}) — using local Whisper", flush=True)
+            try:
+                segs = ai.transcribe_local(chunks) if chunks else []
+            except Exception as e2:
+                print(f"[!] local Whisper failed ({e2}) — single window fallback", flush=True)
+                segs = []
 
         if segs:
             want = min(int(c.get("max_clips_per_video", 6)), budget)
@@ -135,18 +143,25 @@ def main():
 
     force_url = (CFG.get("force_video_url") or "").strip()
     if force_url:
-        vid = ""
-        if "v=" in force_url:
-            vid = force_url.split("v=")[-1].split("&")[0]
-        else:
-            vid = force_url.rstrip("/").split("/")[-1]
-        print(f"[*] FORCE processing {force_url}", flush=True)
-        budget = process_video({
-            "id": vid or "forced",
-            "title": f"Forced clip {vid}",
-            "url": force_url,
-            "channel": "forced",
-        }, state, budget)
+        urls = [u.strip() for u in force_url.replace(",", " ").split() if u.strip()]
+        for fu in urls:
+            if budget <= 0:
+                break
+            vid = ""
+            if "v=" in fu:
+                vid = fu.split("v=")[-1].split("&")[0]
+            else:
+                vid = fu.rstrip("/").split("/")[-1]
+            print(f"[*] FORCE processing {fu}", flush=True)
+            try:
+                budget = process_video({
+                    "id": vid or "forced",
+                    "title": f"Forced clip {vid}",
+                    "url": fu,
+                    "channel": "forced",
+                }, state, budget)
+            except Exception as e:
+                print(f"[!] forced video failed: {e}", flush=True)
         state["initialized"] = True
         st.save(state)
         print(f"[done] budget left: {budget}", flush=True)
@@ -166,10 +181,15 @@ def main():
             break
 
         try:
-            vids = monitor.new_videos(
-                ch["handle"], state,
-                backfill=run["first_run_backfill"]
-            )
+            if CFG.get("random_video", False):
+                rv = monitor.random_long_video(ch["handle"])
+                vids = [rv] if rv else []
+            else:
+                vids = monitor.new_videos(
+                    ch["handle"], state,
+                    backfill=run["first_run_backfill"],
+                    randomize=run.get("random_order", True),
+                )
             st.save(state)
         except Exception as e:
             print(f"[!] monitor failed for {ch['handle']}: {e}", flush=True)
