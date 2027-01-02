@@ -1,44 +1,6 @@
 {
   "seen_videos": [
-    "Cpu37OcZkDs",
-    "_ZUqEla8nko",
-    "eWpr7qU8hJs",
-    "pFWvGjPg9Us",
-    "34zsuyQn_W0",
-    "K1hX54cdhA8",
-    "MxRpi8BEN4Q",
-    "dnbLdUyozKM",
-    "WjCH5JUNzao",
-    "sHpEqeSByPI",
-    "kPI9Mc35mOg",
-    "hUYP14z7zOQ",
-    "q6fgVVmdpgY",
-    "6C-xmYnZ_Rc",
-    "_c2e1NcI3Sc",
-    "D73Kzp_27z4",
-    "S3GnmaXJHG0",
-    "_-1UFoTwoPA",
-    "yDZkr7PFF4s",
-    "l24Po14lHRo",
-    "IRnZETfFJt8",
-    "lyIoqwUGLNM",
-    "XRlA2g3OnFo",
-    "7O4bCOdUcvk",
-    "KVAB_j2LlFI",
-    "cEcB6v5-Evc",
-    "mO8EaR6Bzr8",
-    "JminnDQ_8pI"
   ],
-  "uploaded_clips": [
-    "hUYP14z7zOQ:30:57",
-    "q6fgVVmdpgY:39:69",
-    "6C-xmYnZ_Rc:1892:1917",
-    "_c2e1NcI3Sc:354:379",
-    "cEcB6v5-Evc:337:365",
-    "mO8EaR6Bzr8:5879:5904",
-    "mO8EaR6Bzr8:7689:7714",
-    "JminnDQ_8pI:300:325",
-    "JminnDQ_8pI:688:717"
-  ],
-  "initialized": true
+  "uploaded_clips": [ ],
+  "initialized": false
 }
