@@ -82,6 +82,8 @@ jobs:
           YT_CLIENT_SECRET:    ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN:    ${{ secrets.YT_REFRESH_TOKEN }}
           YT_PROXY:            ${{ secrets.YT_PROXY }}
+          COBALT_API_URL: ${{ secrets.COBALT_API_URL }}
+          COBALT_API_KEY: ${{ secrets.COBALT_API_KEY }}
         run: python -m src.main
 
       - name: Persist state
