@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import time
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -27,10 +28,18 @@ def video_id(url):
     return None
 
 
-def _stream(url, dest, timeout=60, label=""):
+def _stream(url, dest, timeout=60, label="", headers_out=None):
     with requests.get(url, stream=True, headers=UA, timeout=(15, timeout)) as r:
+        if headers_out is not None:
+            try:
+                headers_out.update(dict(r.headers or {}))
+            except Exception:
+                pass
         r.raise_for_status()
-        total = int(r.headers.get("Content-Length") or 0)
+        try:
+            total = int(r.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            total = 0
         done = 0
         last = 0.0
         with open(dest, "wb") as f:
@@ -158,18 +167,73 @@ def download_piped(url, out_dir, instances, max_height=1080, proxy=None, timeout
 
 
 DEFAULT_COBALT_INSTANCES = [
-    "https://api.cobalt.liubquanti.click",  # relay of community instances, no JWT
-    "https://api-cobalt.eversiege.network",
-    "https://api.qwkuns.me",
-    "https://apicobalt.mgytr.top",
-    "https://nuko-c.meowing.de",
-    "https://kitty.tame.gg",
+    # Public relay over community instances: no auth, but rate limited
+    # (RateLimit headers: 5 requests / 180 s). Sometimes routes to a backend
+    # whose tunnel comes back empty, so retries matter.
+    "https://api.cobalt.liubquanti.click",
+    # These two answer without auth when Cloudflare is not challenging.
+    "https://cobaltapi.cjs.nz",
+    "https://rue-cobalt.xenon.zone",
 ]
 
-COBALT_QUALITIES = ("720", "480", "360")
+COBALT_QUALITIES = ("1080", "720", "480", "360")
 
 
-def _cobalt_request(api_url, url, quality, api_key="", timeout=20):
+def _host(url):
+    try:
+        return (urlparse(str(url)).netloc or "").lower()
+    except Exception:
+        return ""
+
+
+def _note_quota(quota, host, headers=None, status=None):
+    """Remember when a host's Cobalt rate-limit window resets."""
+    if not host:
+        return
+    headers = headers or {}
+    try:
+        rem = headers.get("RateLimit-Remaining")
+        reset = headers.get("RateLimit-Reset")
+        secs = int(reset) if reset is not None else 180
+        if (rem is not None and int(rem) <= 0) or status == 429:
+            until = time.time() + min(max(secs, 1), 300) + 3
+            if until > quota.get(host, 0.0):
+                quota[host] = until
+    except (TypeError, ValueError):
+        pass
+
+
+def _wait_quota(quota, host, max_wait, label):
+    """Sleep until the host accepts requests again.
+
+    Returns seconds waited (0.0 if no wait needed), or None if the wait
+    would exceed max_wait.
+    """
+    left = quota.get(host, 0.0) - time.time()
+    if left <= 1.0:
+        return 0.0
+    if left > max_wait:
+        return None
+    print(f"[media] third-party: {label} rate limited — waiting {int(left) + 1}s "
+          f"for the limit to reset...", flush=True)
+    time.sleep(left + 0.5)
+    return left + 0.5
+
+
+def _tunnel_expired(stream_url, margin=10):
+    try:
+        exp = parse_qs(urlparse(stream_url).query).get("exp", [None])[0]
+        if not exp:
+            return False
+        exp = float(exp)
+        if exp > 1e12:
+            exp /= 1000.0
+        return exp - margin <= time.time()
+    except Exception:
+        return False
+
+
+def _cobalt_request(api_url, url, quality, api_key="", timeout=20, meta=None):
     headers = {"Accept": "application/json", "Content-Type": "application/json", **UA}
     if api_key:
         headers["Authorization"] = f"Api-Key {api_key}"
@@ -183,6 +247,12 @@ def _cobalt_request(api_url, url, quality, api_key="", timeout=20):
     }
     r = requests.post(api_url.rstrip("/") + "/", json=payload,
                       headers=headers, timeout=timeout)
+    if meta is not None:
+        meta["status"] = getattr(r, "status_code", None)
+        try:
+            meta["headers"] = dict(r.headers or {})
+        except Exception:
+            meta["headers"] = {}
     try:
         return r.json()
     except ValueError:
@@ -231,12 +301,16 @@ def download_cobalt(url, out_dir, api_url, api_key="", timeout=40):
 
 
 def download_cobalt_community(url, out_dir, instances=None,
-                              qualities=COBALT_QUALITIES, rounds=3,
-                              timeout=20, delay=1.5):
+                              qualities=COBALT_QUALITIES, rounds=6,
+                              timeout=45, delay=1.5, max_wait=900):
     """Try public Cobalt relays/instances with retries and quality fallback.
 
-    Public relays fail often (rate limits, upstream bot checks) but usually
-    answer within a few tries, so each round retries every usable instance.
+    Public relays fail often: rate limits, upstream bot checks, and tunnels
+    that come back empty. Each round makes ONE request per instance with the
+    next quality (1080 -> 720 -> 480 -> 360) so a tight rate limit is not
+    burned in one go. Cobalt reports its limit in RateLimit-* headers; when a
+    host is exhausted we sleep until the window resets (tunnels expire after
+    ~90 s, so a tunnel is never requested under an exhausted quota).
     Instances that demand auth are skipped after the first refusal.
     """
     instances = list(instances or DEFAULT_COBALT_INSTANCES)
@@ -244,41 +318,69 @@ def download_cobalt_community(url, out_dir, instances=None,
     dest = os.path.join(out_dir, "source.mp4")
     dead = {}
     errors = []
+    quota = {}      # host -> epoch when its rate-limit window resets
+    waited = 0.0    # seconds spent waiting for rate limits so far
+    qualities = list(qualities) or ["720"]
     for rnd in range(1, max(1, rounds) + 1):
         alive = [b for b in instances if b not in dead]
         if not alive:
             break
         print(f"[media] third-party: Cobalt community round {rnd}/{rounds} "
-              f"({len(alive)} instances, up to {len(qualities)} qualities each)", flush=True)
+              f"({len(alive)} instances)", flush=True)
         for base in alive:
-            for q in qualities:
-                try:
-                    data = _cobalt_request(base, url, q, timeout=timeout)
-                except Exception as e:
-                    errors.append(f"{base} q={q}: {str(e)[:100]}")
-                    continue
-                stream_url = _cobalt_stream_url(data)
-                if stream_url:
-                    try:
-                        print(f"[media] third-party: Cobalt {base} answered "
-                              f"(q={q}), downloading...", flush=True)
-                        _stream(stream_url, dest, label="cobalt", timeout=120)
-                    except Exception as e:
-                        errors.append(f"{base} q={q}: stream failed {str(e)[:100]}")
-                        continue
-                    print(f"[media] ✅ third-party (Cobalt community) ready "
-                          f"({os.path.getsize(dest) / 1048576:.1f} MB)", flush=True)
-                    return dest
+            host = _host(base)
+            q = qualities[(rnd - 1) % len(qualities)]
+            slept = _wait_quota(quota, host, max_wait - waited, base)
+            if slept is None:
+                left = int(quota.get(host, 0.0) - time.time())
+                errors.append(f"{base}: rate limited for another {left}s")
+                dead[base] = "rate limited"
+                continue
+            waited += slept
+            meta = {}
+            try:
+                data = _cobalt_request(base, url, q, timeout=timeout, meta=meta)
+            except Exception as e:
+                errors.append(f"{base} q={q}: {str(e)[:100]}")
+                continue
+            _note_quota(quota, host, meta.get("headers"), meta.get("status"))
+            stream_url = _cobalt_stream_url(data)
+            if not stream_url:
                 err = data.get("error") or {}
                 code = str(err.get("code") if isinstance(err, dict) else err)
-                errors.append(f"{base} q={q}: {_cobalt_error_text(data)}")
+                errors.append(f"{base} q={q}: {_cobalt_error_text(data, meta.get('status'))}")
                 if "jwt" in code or "auth" in code or "turnstile" in code:
                     dead[base] = code
-                    break
-                if "youtube.login" in code:
-                    # upstream needs cookies; a different quality on this
-                    # instance won't help in the same round
-                    break
+                continue
+            thost = _host(stream_url)
+            if thost == host:
+                # fetching the tunnel goes through the same rate-limited host
+                if _tunnel_expired(stream_url):
+                    errors.append(f"{base} q={q}: tunnel link already expired")
+                    continue
+                slept = _wait_quota(quota, host, max_wait - waited, base)
+                if slept is None or _tunnel_expired(stream_url):
+                    errors.append(f"{base} q={q}: no rate-limit quota left for the tunnel download")
+                    continue
+                waited += slept
+            print(f"[media] third-party: Cobalt {base} answered (q={q}), downloading...", flush=True)
+            th = {}
+            try:
+                _stream(stream_url, dest, label="cobalt", timeout=150, headers_out=th)
+            except Exception as e:
+                if thost == host:
+                    _note_quota(quota, host, th)
+                msg = f"tunnel failed {str(e)[:110]}"
+                errors.append(f"{base} q={q}: {msg}")
+                print(f"[media] ✖ Cobalt {base} q={q}: {msg}", flush=True)
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+                continue
+            print(f"[media] ✅ third-party (Cobalt community) ready "
+                  f"({os.path.getsize(dest) / 1048576:.1f} MB)", flush=True)
+            return dest
         if rnd < rounds:
             time.sleep(delay)
     raise RuntimeError("cobalt community failed: " + "; ".join(errors[-8:]))

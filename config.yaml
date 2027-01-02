@@ -13,14 +13,14 @@ download_height: 1080
 # Set thirdparty_first: false to try yt-dlp with cookies/POT first instead.
 download:
   thirdparty_first: true
+  # Only list instances that answer without a login/JWT; the rest just waste time.
+  # The relay is rate limited (5 requests / 3 min), so the code waits for the
+  # limit to reset between rounds instead of hammering it.
   cobalt_instances:
     - "https://api.cobalt.liubquanti.click"
-    - "https://api-cobalt.eversiege.network"
-    - "https://api.qwkuns.me"
-    - "https://apicobalt.mgytr.top"
-    - "https://nuko-c.meowing.de"
-    - "https://kitty.tame.gg"
-  cobalt_rounds: 3
+    - "https://cobaltapi.cjs.nz"
+    - "https://rue-cobalt.xenon.zone"
+  cobalt_rounds: 6
   piped_instances:
     - "https://api.piped.private.coffee"
     - "https://pipedapi.ducks.party"
