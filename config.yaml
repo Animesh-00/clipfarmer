@@ -3,15 +3,20 @@ channels:
     name: "HydraSZN"
 
 # Set this to a direct YouTube URL to force-process one specific long video immediately (leave "" normally)
+# Also accepts several URLs separated by spaces or commas.
 force_video_url: ""
 
 download_height: 1080
 
-# Download order: yt-dlp with your account cookies + local POT provider first
-# (most reliable). Third-party relays only run as a fallback and fail fast:
-# public Cobalt instances are usually Cloudflare-blocked or rate limited.
+# Content-farm mode: pick a random long-form upload from each channel instead
+# of only brand-new ones.
+random_video: true
+
+# Download order: yt-dlp with the runner's PO token provider first (works
+# without account cookies), then ytagent (its own token provider), then public
+# relays as a last resort (usually dead — they fail fast now).
 # To use your own Cobalt server, set COBALT_API_URL (and COBALT_API_KEY) in
-# repo Secrets — the workflow passes them through as env vars.
+# repo Secrets.
 download:
   thirdparty_first: false
   cobalt_instances:
@@ -45,6 +50,9 @@ clip:
   caption_margin_v: 330
   # extra motion / polish
   zoom_effect: true
+  face_follow: true
+  hook_card: true
+  progress_bar: true
   vignette: true
   film_grain: true
   # random tweet-style caption card at the top of every clip
@@ -78,6 +86,8 @@ llm:
   groq_fallback_models:
     - "openai/gpt-oss-120b"
   groq_whisper_model: "whisper-large-v3"
+  # used on the runner when GROQ_API_KEY is missing or out of quota (free, local)
+  local_whisper_model: "base"
   openrouter_models: []
   openrouter_auto: false
 
@@ -88,6 +98,7 @@ upload:
   description_footer: "\n\nFull video: {source_url}\nChannel: https://www.youtube.com/@theusernameistakenbutiamnot"
 
 run:
+  random_order: true
   max_videos_per_run: 100
   max_total_clips: 100
   first_run_backfill: true
