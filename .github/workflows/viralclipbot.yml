@@ -1,0 +1,145 @@
+name: ViralClipBot
+
+# Runs ONLY ViralClipBot. Disable or delete clipfarmer.yml so ClipFarmer
+# does not run alongside it.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "Search query (leave empty to use DEFAULT_QUERIES below)"
+        required: false
+        default: ""
+      max_videos:
+        description: "Max candidates per query"
+        required: false
+        default: "5"
+      clips_per_video:
+        description: "Clips per video"
+        required: false
+        default: "3"
+      use_llm:
+        description: "Use local Ollama scoring (false = heuristic scorer only)"
+        type: boolean
+        required: false
+        default: true
+      i_have_rights:
+        description: "Confirm you own or have permission for every candidate (leave off for random videos)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viralclipbot
+  cancel-in-progress: false
+
+jobs:
+  viralclipbot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: viralclipbot
+    env:
+      YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+      ALLOWED_CHANNEL_IDS: ${{ vars.ALLOWED_CHANNEL_IDS }}
+      ALLOW_CREATIVE_COMMONS: "true"
+      OLLAMA_URL: "http://127.0.0.1:11434"
+      OLLAMA_MODEL: "llama3.2:3b"
+      OLLAMA_TIMEOUT_SEC: "240"
+      WHISPER_MODEL: "base"
+      WHISPER_DEVICE: "cpu"
+      WHISPER_COMPUTE_TYPE: "int8"
+      USE_TRANSCRIPT_API: "true"
+      CLIP_MIN_SEC: "15"
+      CLIP_MAX_SEC: "60"
+      MAX_CLIPS_PER_VIDEO: "3"
+      TARGET_WIDTH: "1080"
+      TARGET_HEIGHT: "1920"
+      TARGET_FPS: "30"
+      MAX_SOURCE_DURATION_SEC: "1200"
+      INCLUDE_SHORTS: "false"
+      PYTHONUNBUFFERED: "1"
+      # Queries used on schedule runs (one per line)
+      DEFAULT_QUERIES: |
+        how to save money
+        startup founder stories
+      DISPATCH_QUERY: ${{ github.event.inputs.query }}
+      MAX_VIDEOS: ${{ github.event.inputs.max_videos || '5' }}
+      CLIPS_PER_VIDEO: ${{ github.event.inputs.clips_per_video || '3' }}
+      USE_LLM: ${{ github.event.inputs.use_llm || 'true' }}
+      I_HAVE_RIGHTS: ${{ github.event.inputs.i_have_rights || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: viralclipbot/requirements.txt
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+
+      - name: Start local Ollama (optional; falls back to heuristic if it fails)
+        if: env.USE_LLM == 'true'
+        continue-on-error: true
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break
+            sleep 2
+          done
+          ollama pull "$OLLAMA_MODEL"
+
+      - name: Doctor
+        run: python -m viralclipbot doctor
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Run ViralClipBot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t QUERIES <<< "${DISPATCH_QUERY:-$DEFAULT_QUERIES}"
+          RIGHTS_FLAG=()
+          if [ "${I_HAVE_RIGHTS}" = "true" ]; then RIGHTS_FLAG=(--i-have-rights); fi
+          LLM_FLAG=()
+          if [ "${USE_LLM}" != "true" ]; then LLM_FLAG=(--no-llm); fi
+          for q in "${QUERIES[@]}"; do
+            q="$(echo "$q" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -z "$q" ] && continue
+            slug="$(echo "$q" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\+/_/g;s/^_//;s/_$//')"
+            echo "=== Query: $q ==="
+            python -m viralclipbot run \
+              --query "$q" \
+              --max-videos "$MAX_VIDEOS" \
+              --clips-per-video "$CLIPS_PER_VIDEO" \
+              --platform shorts \
+              --published-after 30d \
+              --min-duration 60 \
+              --candidates-output "candidates_${slug}.json" \
+              "${LLM_FLAG[@]}" "${RIGHTS_FLAG[@]}" || echo "::warning::run failed or found nothing for: $q"
+          done
+
+      - name: Upload clips
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viralclipbot-clips-${{ github.run_number }}
+          path: |
+            viralclipbot/output/
+            viralclipbot/candidates_*.json
+          if-no-files-found: warn
+          retention-days: 14
