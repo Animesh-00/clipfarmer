@@ -89,6 +89,38 @@ def _parse_float(env: Mapping[str, str], key: str, default: float, minimum: floa
     return value
 
 
+LICENSE_FILTERS = ("any", "creativeCommon", "youtube")
+_LICENSE_ALIASES = {
+    "": "",
+    "auto": "",
+    "any": "any",
+    "youtube": "youtube",
+    "standard": "youtube",
+    "creativecommon": "creativeCommon",
+    "creative_common": "creativeCommon",
+    "creative-common": "creativeCommon",
+    "creative commons": "creativeCommon",
+    "cc": "creativeCommon",
+}
+
+
+def normalize_license_filter(value: object) -> str:
+    """Normalise a YouTube search license filter ('' means auto).
+
+    Accepted values: any, creativeCommon, youtube (plus friendly aliases like
+    'cc'). Raises ConfigError for anything else.
+    """
+    raw = str(value or "").strip()
+    if raw in LICENSE_FILTERS:
+        return raw
+    alias = _LICENSE_ALIASES.get(raw.lower())
+    if alias is None:
+        raise ConfigError(
+            f"unsupported license filter {raw!r}; use creativeCommon, any, or youtube"
+        )
+    return alias
+
+
 def _parse_list(raw: str) -> frozenset[str]:
     items = []
     for chunk in raw.replace("\n", ",").split(","):
@@ -124,6 +156,7 @@ class Settings:
     max_source_duration_sec: int = 1200
     allowed_channel_ids: frozenset[str] = frozenset()
     allow_creative_commons: bool = True
+    search_license: str = ""
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
     ytdlp_bin: str = "yt-dlp"
@@ -183,6 +216,7 @@ class Settings:
             max_source_duration_sec=_parse_int(source, "MAX_SOURCE_DURATION_SEC", 1200, minimum=60),
             allowed_channel_ids=_parse_list(_get(source, "ALLOWED_CHANNEL_IDS")),
             allow_creative_commons=_parse_bool(source.get("ALLOW_CREATIVE_COMMONS"), True),
+            search_license=normalize_license_filter(_get(source, "SEARCH_LICENSE")),
             ffmpeg_bin=_get(source, "FFMPEG_BIN", "ffmpeg") or "ffmpeg",
             ffprobe_bin=_get(source, "FFPROBE_BIN", "ffprobe") or "ffprobe",
             ytdlp_bin=_get(source, "YTDLP_BIN", "yt-dlp") or "yt-dlp",
@@ -198,6 +232,8 @@ class Settings:
             )
         if self.max_source_duration_sec < self.clip_max_sec:
             errors.append("MAX_SOURCE_DURATION_SEC must be >= CLIP_MAX_SEC")
+        if self.search_license not in ("", *LICENSE_FILTERS):
+            errors.append("SEARCH_LICENSE must be one of: creativeCommon, any, youtube")
         if self.target_width % 2 or self.target_height % 2:
             errors.append("TARGET_WIDTH and TARGET_HEIGHT must be even numbers for H.264/yuv420p")
         if self.target_width >= self.target_height:
