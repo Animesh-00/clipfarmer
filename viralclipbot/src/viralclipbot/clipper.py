@@ -251,17 +251,14 @@ def write_title_ass(
         rows = utils.wrap_text(headline.upper(), 20)[:3]
         text = "\\N".join(rows)
         events.append(
-            f"Dialogue: 1,{_ass_time(0)},{_ass_time(show_for)},Headline,,0,0,0,,"
-            f"{{\\fscx78\\fscy78\\t(0,110,\\fscx106\\fscy106)\\t(110,190,\\fscx100\\fscy100)"
-            f"\\fad(100,220)}}{text}"
+            f"Dialogue: 1,{_ass_time(0)},{_ass_time(show_for)},Headline,,0,0,0,, "
         )
     if on_screen_text:
         rows = utils.wrap_text(on_screen_text.upper(), 20)[:2]
         text = "\\N".join(rows)
         os_for = max(0.5, min(3.0, duration))
         events.append(
-            f"Dialogue: 0,{_ass_time(0)},{_ass_time(os_for)},OnScreen,,0,0,0,,"
-            f"{{\\fad(100,250)}}{text}"
+            f"Dialogue: 0,{_ass_time(0)},{_ass_time(os_for)},OnScreen,,0,0,0,, "
         )
     out = Path(ass_path)
     out.write_text(_ass_header(width, height, styles) + "\n".join(events) + "\n", encoding="utf-8")
@@ -392,20 +389,22 @@ def render_clip(
         if use_music and music is not None:
             cmd += ["-stream_loop", "-1", "-i", str(music)]
             filter_parts.append(
-                "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[voice]"
+                "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+                "aformat=channel_layouts=stereo[voice]"
             )
             filter_parts.append(
-                f"[1:a]volume=0.15,aresample=48000,atrim=0:{duration:.3f},"
+                f"[1:a]volume=0.15,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{duration:.3f},"
                 "asetpts=PTS-STARTPTS[bg]"
             )
             filter_parts.append(
                 "[voice][bg]amix=inputs=2:duration=first:dropout_transition=2,"
-                "alimiter=limit=0.95,afade=t=out:st="
+                "aformat=channel_layouts=stereo,alimiter=limit=0.95,afade=t=out:st="
                 f"{max(0.0, duration - 0.3):.3f}:d=0.3[aout]"
             )
         else:
             filter_parts.append(
                 "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+                "aformat=channel_layouts=stereo,"
                 f"afade=t=out:st={max(0.0, duration - 0.3):.3f}:d=0.3[aout]"
             )
         maps += ["-map", "[aout]"]
