@@ -251,14 +251,17 @@ def write_title_ass(
         rows = utils.wrap_text(headline.upper(), 20)[:3]
         text = "\\N".join(rows)
         events.append(
-            f"Dialogue: 1,{_ass_time(0)},{_ass_time(show_for)},Headline,,0,0,0,, "
+            f"Dialogue: 1,{_ass_time(0)},{_ass_time(show_for)},Headline,,0,0,0,,"
+            f"{{\\fscx78\\fscy78\\t(0,110,\\fscx106\\fscy106)\\t(110,190,\\fscx100\\fscy100)"
+            f"\\fad(100,220)}}{text}"
         )
     if on_screen_text:
         rows = utils.wrap_text(on_screen_text.upper(), 20)[:2]
         text = "\\N".join(rows)
         os_for = max(0.5, min(3.0, duration))
         events.append(
-            f"Dialogue: 0,{_ass_time(0)},{_ass_time(os_for)},OnScreen,,0,0,0,, "
+            f"Dialogue: 0,{_ass_time(0)},{_ass_time(os_for)},OnScreen,,0,0,0,,"
+            f"{{\\fad(100,250)}}{text}"
         )
     out = Path(ass_path)
     out.write_text(_ass_header(width, height, styles) + "\n".join(events) + "\n", encoding="utf-8")
