@@ -1,4 +1,4 @@
-import os, glob, subprocess, time, requests, shutil, wave, array, math
+import os, glob, subprocess, time, requests, shutil, wave, array, math, random
 from .config import CFG
 from . import thirdparty
 
@@ -490,6 +490,148 @@ def write_srt(segments, clip_start, clip_end, path):
     with open(path, "w") as f:
         f.write("\n".join(lines))
 
+def _ass_time(t):
+    t = max(0.0, float(t))
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def _ass_color(hex_color, default="&H0000E5FF&"):
+    """'#RRGGBB' -> ASS '&HAABBGGRR&' (yellow default)."""
+    c = str(hex_color or "").strip().lstrip("#")
+    if len(c) != 6:
+        return default
+    try:
+        r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    except ValueError:
+        return default
+    return f"&H00{b:02X}{g:02X}{r:02X}&"
+
+
+def _wrap_text(text, width):
+    words = str(text or "").split()
+    lines, cur = [], ""
+    for w in words:
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _caption_cues(segments, clip_start, clip_end, words_per_cue=3):
+    """Turn transcript segments into short timed cues with a key word."""
+    cues = []
+    for seg in segments or []:
+        try:
+            s = max(float(seg.get("start", 0)), float(clip_start))
+            e = min(float(seg.get("end", 0)), float(clip_end))
+        except (TypeError, ValueError):
+            continue
+        text = (seg.get("text") or "").strip()
+        if not text or e - s < 0.08:
+            continue
+        words = text.split()
+        groups, cur = [], []
+        for w in words:
+            cur.append(w)
+            if len(cur) >= words_per_cue:
+                groups.append(cur)
+                cur = []
+        if cur:
+            groups.append(cur)
+        weights = [sum(len(w) + 1.5 for w in g) for g in groups]
+        total = sum(weights) or 1.0
+        t = s
+        for g, wt in zip(groups, weights):
+            dur = (e - s) * wt / total
+            key = max(range(len(g)), key=lambda i: len(g[i].strip(".,!?\"'()")))
+            cues.append({"start": t, "end": min(t + dur, e), "words": g, "key": key})
+            t += dur
+    return cues
+
+
+def write_ass(segments, clip_start, clip_end, path, font_size=84,
+              highlight="#FFE600", margin_v=330, play=(1080, 1920)):
+    """Viral-style captions: 1-3 uppercase words per cue, pop animation and a
+    highlighted key word. Rendered by ffmpeg's `ass` filter."""
+    hi = _ass_color(highlight)
+    white = "&H00FFFFFF&"
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {play[0]}\nPlayResY: {play[1]}\n"
+        "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Pop,DejaVu Sans,{int(font_size)},{white},{white},"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,{int(margin_v)},1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+        "MarginV, Effect, Text\n"
+    )
+    lines = []
+    for cue in _caption_cues(segments, clip_start, clip_end):
+        rows, cur, cur_len = [], [], 0
+        for i, w in enumerate(cue["words"]):
+            add = len(w) + (1 if cur else 0)
+            if cur and cur_len + add > 16:
+                rows.append(cur)
+                cur, cur_len = [], 0
+                add = len(w)
+            cur.append(i)
+            cur_len += add
+        if cur:
+            rows.append(cur)
+        row_texts = []
+        for row in rows:
+            parts = []
+            for i in row:
+                up = cue["words"][i].upper()
+                if i == cue["key"]:
+                    parts.append(f"{{\\c{hi}}}{up}{{\\c{white}}}")
+                else:
+                    parts.append(up)
+            row_texts.append(" ".join(parts))
+        text = "\\N".join(row_texts)
+        text = ("{\\fscx78\\fscy78\\t(0,90,\\fscx106\\fscy106)"
+                "\\t(90,170,\\fscx100\\fscy100)}") + text
+        lines.append(
+            f"Dialogue: 0,{_ass_time(cue['start'] - clip_start)},"
+            f"{_ass_time(cue['end'] - clip_start)},Pop,,0,0,0,,{text}"
+        )
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(head + "\n".join(lines) + "\n")
+
+
+def _brand(brand):
+    b = brand or {}
+    return {
+        "name": (b.get("name") or "").strip() or "ClipFarmer",
+        "handle": (b.get("handle") or "").strip(),
+        "logo": (b.get("logo") or "").strip(),
+    }
+
+
+def _logo_path(path):
+    if path and os.path.exists(path) and os.path.getsize(path) > 0:
+        return os.path.abspath(path)
+    return None
+
+
+def pick_tweet_caption(cfg):
+    captions = [str(x).strip() for x in (cfg.get("tweet_captions") or []) if str(x).strip()]
+    return random.choice(captions) if captions else ""
+
+
 def _make_phonk_bed(out_wav, dur):
     subprocess.run([
         "ffmpeg", "-y", "-f", "lavfi",
@@ -498,8 +640,10 @@ def _make_phonk_bed(out_wav, dur):
         "-c:a", "pcm_s16le", out_wav
     ], check=True, capture_output=True)
 
-def make_clip(src, start, end, out_path, srt_path=None):
+def make_clip(src, start, end, out_path, srt_path=None, segments=None):
     c = CFG["clip"]
+    brand = _brand(CFG.get("brand"))
+    logo = _logo_path(brand["logo"])
     W, H = c["width"], c["height"]
     dur = end - start
     print(f"[media] 🎬 Rendering AURA clip {start:.1f}s → {end:.1f}s ({dur:.1f}s)...", flush=True)
@@ -507,8 +651,82 @@ def make_clip(src, start, end, out_path, srt_path=None):
     work_dir = os.path.dirname(out_path)
     os.makedirs(work_dir, exist_ok=True)
 
-    if srt_path and c.get("burn_subtitles", True):
-        shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
+    k = W / 1080.0
+
+    def S(v):
+        return max(1, int(round(v * k)))
+
+    font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    font_bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    if not os.path.exists(font_bold):
+        font_bold = font_regular if os.path.exists(font_regular) else ""
+    if not os.path.exists(font_regular):
+        font_regular = font_bold
+
+    def drawtext(textfile, x, y, size, color, bold=False):
+        ff = font_bold if bold else font_regular
+        parts = []
+        if ff:
+            parts.append(f"fontfile={ff}")
+        parts += [f"textfile={textfile}", f"fontsize={S(size)}",
+                  f"fontcolor={color}", f"x={S(x)}", f"y={S(y)}"]
+        return "drawtext=" + ":".join(parts)
+
+    ass_name = None
+    srt_name = None
+    if c.get("burn_subtitles", True):
+        if segments is not None:
+            write_ass(segments, start, end, os.path.join(work_dir, "subs.ass"),
+                      font_size=c.get("caption_font_size", 84),
+                      highlight=c.get("caption_highlight", "#FFE600"),
+                      margin_v=c.get("caption_margin_v", 330))
+            ass_name = "subs.ass"
+        elif srt_path and os.path.exists(srt_path):
+            shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
+            srt_name = "subs.srt"
+
+    # ---- X/Twitter-style caption card: brand name, handle, logo, random post ----
+    card_filters, avatar = [], None
+    tweet = pick_tweet_caption(c) if c.get("tweet_card", True) else ""
+    if tweet:
+        lines = _wrap_text(tweet, 40)[:3]
+        card_x, card_y, card_w = 56, 84, 968
+        avatar_size = 96
+        avatar = (88, card_y + 28, avatar_size)
+        text_x = 88 + avatar_size + 24
+        line_h = 46
+        card_h = 142 + len(lines) * line_h + 22
+        card_filters.append(
+            f"drawbox=x={S(card_x + 6)}:y={S(card_y + 8)}:w={S(card_w)}:h={S(card_h)}"
+            ":color=black@0.35:t=fill")
+        card_filters.append(
+            f"drawbox=x={S(card_x)}:y={S(card_y)}:w={S(card_w)}:h={S(card_h)}"
+            ":color=white@0.95:t=fill")
+        with open(os.path.join(work_dir, "cf_name.txt"), "w", encoding="utf-8") as f:
+            f.write(brand["name"])
+        card_filters.append(drawtext("cf_name.txt", text_x, card_y + 24, 34, "black", bold=True))
+        if brand["handle"]:
+            with open(os.path.join(work_dir, "cf_handle.txt"), "w", encoding="utf-8") as f:
+                f.write(brand["handle"])
+            card_filters.append(drawtext("cf_handle.txt", text_x, card_y + 66, 25, "0x536471"))
+        if not logo:
+            bx, by, bs = avatar
+            card_filters.append(
+                f"drawbox=x={S(bx)}:y={S(by)}:w={S(bs)}:h={S(bs)}:color=0x1DA1F2:t=fill")
+            with open(os.path.join(work_dir, "cf_init.txt"), "w", encoding="utf-8") as f:
+                f.write((brand["name"][:1] or "C").upper())
+            card_filters.append(
+                "drawtext="
+                + ("fontfile=%s:" % font_bold if font_bold else "")
+                + "textfile=cf_init.txt:"
+                + f"fontsize={S(52)}:fontcolor=white:"
+                + f"x={S(bx + bs / 2)}-text_w/2:y={S(by + bs / 2)}-text_h/2")
+        for i, line in enumerate(lines):
+            fn = f"cf_line{i}.txt"
+            with open(os.path.join(work_dir, fn), "w", encoding="utf-8") as f:
+                f.write(line)
+            card_filters.append(drawtext(fn, 88, card_y + 142 + i * line_h, 32, "black"))
+        print(f"[media] 🐦 tweet card: {tweet}", flush=True)
 
     margin_v = c.get("subtitle_margin_v", 130)
     font_size = c.get("subtitle_font_size", 18)
@@ -516,45 +734,56 @@ def make_clip(src, start, end, out_path, srt_path=None):
     wm_margin_v = c.get("watermark_margin_v", 54)
     wm_font_size = c.get("watermark_font_size", 13)
 
-    font_regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    has_audio = _has_audio(src)
-
-    vf_parts = [
-        f"scale={W}:{H}:force_original_aspect_ratio=increase",
-        f"crop={W}:{H}",
-        "eq=contrast=1.10:saturation=1.28:brightness=0.02",
-        "colorbalance=rs=0.02:gs=-0.01:bs=0.05",
-        "unsharp=5:5:0.8:3:3:0.4",
-        "fade=t=in:st=0:d=0.12:color=white",
+    # ---- video filter chain ----
+    chain = []
+    if c.get("zoom_effect", True):
+        sw = int(round(W * 1.10)) // 2 * 2
+        sh = int(round(H * 1.10)) // 2 * 2
+        chain += [
+            f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
+            f"crop={sw}:{sh}",
+            f"crop={W}:{H}:x='(iw-ow)/2+(iw-ow)/2*sin(t*0.45)':"
+            "y='(ih-oh)/2+(ih-oh)/2*sin(t*0.30+1)'",
+        ]
+    else:
+        chain += [f"scale={W}:{H}:force_original_aspect_ratio=increase", f"crop={W}:{H}"]
+    chain += [
+        "eq=contrast=1.12:saturation=1.32:brightness=0.02",
+        "colorbalance=rs=0.03:gs=-0.01:bs=0.06",
+        "unsharp=5:5:1.0:3:3:0.5",
     ]
-
-    if srt_path and c.get("burn_subtitles", True):
-        vf_parts.append(
+    if c.get("vignette", True):
+        chain.append("vignette=PI/5")
+    if c.get("film_grain", True):
+        chain.append("noise=alls=5:allf=t+u")
+    if ass_name:
+        chain.append(f"ass={ass_name}")
+    elif srt_name:
+        chain.append(
             "subtitles=subs.srt:force_style="
             f"'FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
             "BorderStyle=1,Outline=3,Shadow=0,"
             f"Alignment=2,MarginV={margin_v}'"
         )
-
-    if wm_text:
+    chain += card_filters
+    if wm_text and not logo:
         safe_wm = wm_text.replace(":", r"\:").replace("'", "")
         if os.path.exists(font_regular):
-            vf_parts.append(
+            chain.append(
                 f"drawtext=fontfile={font_regular}:text='{safe_wm}':"
                 f"fontcolor=white@0.82:fontsize={wm_font_size}:"
                 "shadowcolor=black@0.85:shadowx=1:shadowy=1:"
                 f"x=(w-text_w)/2:y=h-{wm_margin_v}"
             )
         else:
-            vf_parts.append(
+            chain.append(
                 f"drawtext=text='{safe_wm}':"
                 f"fontcolor=white@0.82:fontsize={wm_font_size}:"
                 f"x=(w-text_w)/2:y=h-{wm_margin_v}"
             )
 
-    vf = ",".join(vf_parts)
-
+    has_audio = _has_audio(src)
     bg_music = None
     for ext in [".mp3", ".m4a", ".wav"]:
         p = os.path.join(".", f"bg_music{ext}")
@@ -562,52 +791,61 @@ def make_clip(src, start, end, out_path, srt_path=None):
             bg_music = p
             break
 
+    n_inputs = 1
     cmd = ["ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}", "-i", src]
-    audio_args = []
     vol = c.get("bg_music_volume", 0.18)
-
+    audio_in = None
     if bg_music:
         cmd += ["-stream_loop", "-1", "-i", bg_music]
-        if has_audio:
-            audio_args = [
-                "-filter_complex",
-                f"[0:a]volume=1.0[voice];[1:a]volume={vol},atrim=0:{dur:.3f}[music];"
-                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"alimiter=limit=0.95[aout]",
-                "-map", "[aout]",
-            ]
-        else:
-            audio_args = [
-                "-filter_complex",
-                f"[1:a]volume={vol},atrim=0:{dur:.3f},alimiter=limit=0.95[aout]",
-                "-map", "[aout]",
-            ]
+        audio_in = n_inputs
+        n_inputs += 1
     elif c.get("auto_phonk_bed", True):
         bed = os.path.join(work_dir, "phonk_bed.wav")
         _make_phonk_bed(bed, dur)
         cmd += ["-i", bed]
+        audio_in = n_inputs
+        n_inputs += 1
+    logo_idx = None
+    if logo:
+        cmd += ["-i", logo]
+        logo_idx = n_inputs
+        n_inputs += 1
+
+    # video graph: base chain -> avatar overlay -> watermark logo -> fade
+    fc = [f"[0:v]{','.join(chain)}[vbase]"]
+    vlabel = "vbase"
+    if logo and avatar:
+        ax, ay, asz = avatar
+        fc.append(f"[{logo_idx}:v]split=2[lga][lgb]")
+        fc.append(
+            f"[lga]scale={S(asz)}:{S(asz)}:force_original_aspect_ratio=increase,"
+            f"crop={S(asz)}:{S(asz)}[av]")
+        fc.append(f"[{vlabel}][av]overlay=x={S(ax)}:y={S(ay)}[v1]")
+        vlabel = "v1"
+        fc.append(f"[lgb]scale=-1:{S(120)}[wm]")
+    elif logo:
+        fc.append(f"[{logo_idx}:v]scale=-1:{S(120)}[wm]")
+    if logo:
+        fc.append(f"[{vlabel}][wm]overlay=x=(W-w)/2:y=H-h-{S(48)}[v2]")
+        vlabel = "v2"
+    fc.append(f"[{vlabel}]fade=t=in:st=0:d=0.12:color=white[vout]")
+
+    if audio_in is not None:
         if has_audio:
-            audio_args = [
-                "-filter_complex",
-                f"[0:a]volume=1.0[voice];[1:a]volume={vol}[music];"
-                f"[voice][music]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"alimiter=limit=0.95[aout]",
-                "-map", "[aout]",
-            ]
+            fc.append(
+                f"[0:a]volume=1.0[voice];[{audio_in}:a]volume={vol},"
+                f"atrim=0:{dur:.3f}[music];"
+                f"[voice][music]amix=inputs=2:duration=first:"
+                f"dropout_transition=2,alimiter=limit=0.95[aout]")
         else:
-            audio_args = [
-                "-filter_complex",
-                f"[1:a]volume={vol},alimiter=limit=0.95[aout]",
-                "-map", "[aout]",
-            ]
+            fc.append(
+                f"[{audio_in}:a]volume={vol},atrim=0:{dur:.3f},"
+                f"alimiter=limit=0.95[aout]")
+        maps = ["-map", "[vout]", "-map", "[aout]"]
     else:
-        audio_args = ["-map", "0:a?"]
+        maps = ["-map", "[vout]", "-map", "0:a?"]
 
-    # Any -map disables ffmpeg's automatic stream selection, so the video
-    # stream has to be mapped explicitly or the render is audio-only.
-    audio_args = ["-map", "0:v:0?"] + audio_args
-
-    cmd += ["-t", f"{dur:.3f}", "-vf", vf] + audio_args + [
+    cmd += ["-t", f"{dur:.3f}", "-filter_complex", ";".join(fc)] + maps + [
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-profile:v", "high", "-level", "4.2",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",

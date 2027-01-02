@@ -27,6 +27,13 @@ download:
   cobalt_api_url: ""
   cobalt_api_key: ""
 
+# Brand identity used for the tweet-style caption card and the logo watermark.
+# Drop your logo PNG (transparent background works best) at assets/logo.png.
+brand:
+  name: "theusernameistakenbutiamnot"
+  handle: "@theusernameistakenbutiamnot"
+  logo: "assets/logo.png"
+
 clip:
   min_duration: 18
   max_duration: 58
@@ -34,6 +41,28 @@ clip:
   width: 1080
   height: 1920
   burn_subtitles: true
+  # "pop" captions: 1-3 big bold uppercase words per cue, highlighted key word
+  caption_font_size: 84
+  caption_highlight: "#FFE600"
+  caption_margin_v: 330
+  # extra motion / polish
+  zoom_effect: true
+  vignette: true
+  film_grain: true
+  # random tweet-style caption card at the top of every clip
+  tweet_card: true
+  tweet_captions:
+    - "bro really did all that and kept it"
+    - "this man is not real"
+    - "nah this is actually insane"
+    - "i watched this 5 times and still can't believe it"
+    - "imagine being this guy"
+    - "ain't no way this actually happened"
+    - "the way he just walked away"
+    - "this is the craziest thing i've seen all week"
+    - "who allowed him to do this"
+    - "not gonna lie this changed my life"
+  # text fallback when assets/logo.png is missing
   subtitle_margin_v: 130
   subtitle_font_size: 18
   watermark_text: "youtube.com/@theusernameistakenbutiamnot"

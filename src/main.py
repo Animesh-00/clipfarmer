@@ -91,7 +91,8 @@ def process_video(video, state, budget):
                 srt = None
 
             out = os.path.join(work, f"clip{i}.mp4")
-            media.make_clip(src, c_start, c_end, out, srt)
+            media.make_clip(src, c_start, c_end, out, srt,
+                             segments=segs if segs else None)
 
             title = (
                 (cl.get("title") or cl.get("hook") or video["title"])
