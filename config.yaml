@@ -90,5 +90,5 @@ upload:
 
 run:
   max_videos_per_run: 100
-  max_total_clips: 1
+  max_total_clips: 100
   first_run_backfill: true
