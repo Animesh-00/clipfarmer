@@ -127,9 +127,10 @@ TARGET_FPS=30
 ALLOWED_CHANNEL_IDS=             # comma-separated channel IDs you own/may clip
 ALLOW_CREATIVE_COMMONS=true
 SEARCH_LICENSE=                   # creativeCommon | any | youtube (empty = auto)
+SEARCH_DURATION=                  # short | medium | long | any (empty = auto)
 ```
 
-Additional options (see `.env.example`): `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `USE_TRANSCRIPT_API`, `CACHE_DIR`, `CACHE_TTL_HOURS`, `OLLAMA_TIMEOUT_SEC`, `INCLUDE_SHORTS`, `MAX_SOURCE_DURATION_SEC`, `SEARCH_LICENSE`, `FFMPEG_BIN`, `FFPROBE_BIN`, `YTDLP_BIN`.
+Additional options (see `.env.example`): `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `USE_TRANSCRIPT_API`, `CACHE_DIR`, `CACHE_TTL_HOURS`, `OLLAMA_TIMEOUT_SEC`, `INCLUDE_SHORTS`, `MAX_SOURCE_DURATION_SEC`, `SEARCH_LICENSE`, `SEARCH_DURATION`, `FFMPEG_BIN`, `FFPROBE_BIN`, `YTDLP_BIN`.
 
 ---
 
@@ -161,6 +162,7 @@ python -m viralclipbot discover \
 - `--published-after` accepts offsets (`7d`, `12h`, `90m`), an ISO timestamp, or `none`.
 - `--order` accepts `viewCount`, `relevance`, `date`, `rating`.
 - `--license` uses the official YouTube search `videoLicense` filter: `creativeCommon`, `any`, or `youtube`. By default the search asks YouTube for Creative Commons videos only (`creativeCommon`), because standard-license videos are blocked by the rights gate unless the channel is allowlisted or you pass `--i-have-rights`. When allowlisted channels or `--i-have-rights` are in play, the default becomes `any`. Set `SEARCH_LICENSE` in the environment / `.env` to change the default.
+- `--video-duration` uses the official YouTube search `videoDuration` filter: `short` (<4 min), `medium` (4–20 min), `long` (>20 min), or `any`. By default the auto value matches the duration window — with the default 60 s–1200 s window that means `medium`, so Shorts and videos longer than 20 minutes are excluded by the search itself instead of wasting results. Set `SEARCH_DURATION` to change the default.
 - `--include-shorts` includes videos ≤ 60 s (they get a low duration-fit score).
 - `--json` prints the full ranked candidates JSON to stdout instead of a table.
 - The search pool is up to 2× `--max-videos` (capped at 50) so filtering still leaves up to `--max-videos` candidates. Every skipped video is logged with a reason and stored in the payload's `skipped` list.
@@ -216,6 +218,12 @@ python -m viralclipbot run \
 ```
 
 `run` first saves the ranked candidates to `--candidates-output` (default `candidates.json`), then processes only the permitted ones. For example, with no allowlist and no `--i-have-rights`, only Creative Commons candidates are downloaded.
+
+`run` keeps trying until clips are actually rendered:
+
+- `--min-clips` (default `1`): if the first batch produces fewer clips than this (downloads fail, rights gate skips, transcription errors…), `run` expands the search (5 → 10 → 20 → 50 results), skips candidates it already tried, and keeps processing until at least `--min-clips` clips are rendered. Processing stops as soon as the target is reached. Set to `0` to process only the first batch.
+- `--max-candidates` (default `25`): upper limit on candidates tried while expanding.
+- The candidates JSON is rewritten after each expansion so it reflects the last search.
 
 ### Platforms
 
@@ -314,6 +322,7 @@ The suite runs fully offline:
 - `tests/test_discovery.py` — metadata parsing, title hooks, duration/velocity/engagement scoring, viral-score math, filters, end-to-end `discover_videos` with a fake client, JSON round-trip, and `YouTubeClient` pagination, caching, transient retries with backoff, quota and rate-limit errors (not retried).
 - `tests/test_clipper.py` — SRT timing/wrapping, ASS caption and title generation, escaping, bounded text lines.
 - `tests/test_config.py` — env parsing, validation errors, `.env` reader, duration parsing.
+- `tests/test_cli.py` — `run` keeps expanding the search until `--min-clips` are rendered, stops early once reached, and respects `--max-candidates`.
 
 For a real end-to-end run you need FFmpeg, yt-dlp, an API key, and a video you are allowed to use (for example your own channel or a Creative Commons video).
 
@@ -346,7 +355,8 @@ viralclipbot/
     ├── test_scoring.py
     ├── test_discovery.py
     ├── test_clipper.py
-    └── test_config.py
+    ├── test_config.py
+    └── test_cli.py
 ```
 
 ---
@@ -358,7 +368,7 @@ viralclipbot/
 | `YOUTUBE_API_KEY is not set` | Add the key to `.env` (see setup above). |
 | `YouTube Data API quota exceeded` | Wait for the daily reset (midnight Pacific) or use cached results (`CACHE_TTL_HOURS`). The API key's project quota is 10,000 units/day. |
 | `Ollama unavailable ... using heuristic scorer` | Start Ollama (`ollama serve`) and `ollama pull <model>`; or keep using `--no-llm`. |
-| `yt-dlp failed ... sign-in or bot check` | Do not try to bypass it. Pick another permitted video; the tool deliberately does not use cookies or workarounds. |
+| `yt-dlp failed ... sign-in or bot check` | Do not try to bypass it. YouTube often blocks downloads from GitHub-hosted runners and other datacenter IPs; run ViralClipBot on your own computer or a self-hosted runner. The tool deliberately does not use cookies or workarounds. |
 | `faster-whisper produced no speech segments` | The video may have no speech; captions would be empty. Check the source. |
 | FFmpeg missing encoders | Install a full FFmpeg build (`libx264`, `aac`). |
 | Clip has no captions | The transcript API had no captions and Whisper found no speech, or `--no-captions` was used. |
