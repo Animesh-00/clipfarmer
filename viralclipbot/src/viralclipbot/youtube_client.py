@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import utils
-from .config import Settings
+from .config import Settings, normalize_license_filter
 
 
 class YouTubeError(RuntimeError):
@@ -214,18 +214,27 @@ class YouTubeClient:
         *,
         published_after: str | None = None,
         order: str = "viewCount",
+        video_license: str | None = None,
     ) -> list[str]:
         """Search YouTube and return up to `max_results` video ids.
 
         `published_after` is an RFC3339 timestamp (already computed from offsets).
+        `video_license` uses the official search.list `videoLicense` filter:
+        "creativeCommon", "youtube", or "any"/None for an unfiltered search.
         """
         if not query or not query.strip():
             raise ValueError("query must not be empty")
         if order not in {"viewCount", "relevance", "date", "rating"}:
             raise ValueError(f"unsupported order: {order}")
+        video_license = normalize_license_filter(video_license)
         max_results = max(1, int(max_results))
         key = utils.sha256_key(
-            "search", query.strip().lower(), max_results, published_after or "", order
+            "search",
+            query.strip().lower(),
+            max_results,
+            published_after or "",
+            order,
+            video_license,
         )
         cached = self._cache_get(key)
         if isinstance(cached, list):
@@ -245,6 +254,8 @@ class YouTubeClient:
             }
             if published_after:
                 params["publishedAfter"] = published_after
+            if video_license not in ("", "any"):
+                params["videoLicense"] = video_license
             if page_token:
                 params["pageToken"] = page_token
             response = self._request("search", "list", params)
