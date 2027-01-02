@@ -52,8 +52,12 @@ def _detect(frames, w, h, fps):
         import numpy as np
     except Exception:
         return None
-    path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    cascade = cv2.CascadeClassifier(path)
+    cascade = cv2.CascadeClassifier()
+    for xml in ("haarcascade_frontalface_default.xml",
+                "haarcascade_frontalface_alt2.xml"):
+        cascade.load(os.path.join(cv2.data.haarcascades, xml))
+        if not cascade.empty():
+            break
     if cascade.empty():
         return None
     min_side = max(12, int(w * 0.07))
