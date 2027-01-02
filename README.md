@@ -8,13 +8,14 @@ through GitHub Actions, which also commits `state.json` back to the repo.
 ## Pipeline
 
 ```text
-src/main.py      entry point: monitors channels, processes videos, tracks budget
-src/monitor.py   RSS / yt-dlp channel polling, filters out Shorts, backfill logic
-src/media.py     yt-dlp download (+ ytagent fallback), audio chunks, ffmpeg render
-src/ai.py        Groq Whisper transcription, LLM highlight picking, local fallbacks
-src/upload.py    YouTube resumable upload with OAuth refresh token
-src/state.py     state.json load/save (seen videos + uploaded clips)
-src/config.py    config.yaml + environment secrets
+src/main.py       entry point: monitors channels, processes videos, tracks budget
+src/monitor.py    RSS / yt-dlp channel polling, filters out Shorts, backfill logic
+src/media.py      download orchestration (third-party first, then yt-dlp/ytagent), audio chunks, ffmpeg render
+src/thirdparty.py Piped and Cobalt clients used to fetch videos without YouTube sign-in
+src/ai.py         Groq Whisper transcription, LLM highlight picking, local fallbacks
+src/upload.py     YouTube resumable upload with OAuth refresh token
+src/state.py      state.json load/save (seen videos + uploaded clips)
+src/config.py     config.yaml + environment secrets
 ```
 
 ## Required secrets (GitHub repo → Settings → Secrets and variables → Actions)
@@ -47,6 +48,34 @@ export GROQ_API_KEY=... YT_CLIENT_ID=... YT_CLIENT_SECRET=... YT_REFRESH_TOKEN=.
 python -m src.main
 ```
 
+## Third-party downloads (no YouTube sign-in)
+
+By default the download step now asks a third-party server for the video instead
+of asking YouTube from the GitHub runner's datacenter IP, so no cookies or
+sign-in are needed:
+
+```text
+download_video(url)
+  ├─ 1. Cobalt API          (if download.cobalt_api_url / COBALT_API_URL is set)
+  ├─ 2. ytagent cobalt_community (built-in list of public Cobalt instances)
+  ├─ 3. Piped instances     (download.piped_instances in config.yaml)
+  └─ 4. yt-dlp + ytagent    (old path, uses cookies / PO token / YT_PROXY)
+```
+
+- Public Cobalt instances usually serve the best quality (720p muxed); Piped
+  instances currently serve 360p. Both are full videos with audio, which is
+  what the clip renderer and transcription need.
+- Piped instances are set in `config.yaml` under `download.piped_instances`
+  (currently `api.piped.private.coffee` and `pipedapi.ducks.party`); override
+  locally with `PIPED_INSTANCES=https://a,https://b`.
+- A self-hosted Cobalt server can be used via `COBALT_API_URL` (and
+  `COBALT_API_KEY` if it needs one); put the values in `config.yaml` or export
+  them as environment variables.
+- Set `download.thirdparty_first: false` to go back to yt-dlp first.
+- Third-party instances are free public services and can be down, slow, or
+  rate-limited; when every one fails the code falls through to yt-dlp/ytagent
+  with your cookies and proxy as before, and the video is retried next run.
+
 ## Troubleshooting: YouTube bot check
 
 Symptom in the Actions log:
@@ -63,18 +92,18 @@ whether the POT provider is reachable, and whether `YT_PROXY` is set.
 
 Ways to get downloads through, roughly best first:
 
-1. **Fresh account cookies (`YT_COOKIES`)** — export `cookies.txt` in Netscape format
+1. **Third-party sources (default)** — see the section above; this is what the
+   pipeline now tries first.
+2. **Fresh account cookies (`YT_COOKIES`)** — export `cookies.txt` in Netscape format
    from a signed-in YouTube session in a private window, then base64-encode it into
    the `YT_COOKIES` secret. Session cookies expire and rotate; re-export when the
    log says `auth: NONE` or downloads start failing again. Prefer a spare account:
    YouTube can suspend accounts whose cookies are used by automation.
-2. **Residential proxy (`YT_PROXY`)** — set the secret to an HTTP/SOCKS proxy URL.
+3. **Residential proxy (`YT_PROXY`)** — set the secret to an HTTP/SOCKS proxy URL.
    It is passed to `yt-dlp`, `ytagent` and the monitor lookups, and changes the IP
    YouTube sees, which is usually the actual blocker.
-3. **Self-hosted runner or home machine** — run `python -m src.main` from a home
+4. **Self-hosted runner or home machine** — run `python -m src.main` from a home
    connection, on a schedule or as a self-hosted GitHub Actions runner.
-4. **Third-party fetch API** — a plugin or service that downloads from its own
-   infrastructure.
 
 When every attempt fails the video is skipped for that run and retried next time;
 `state.json` does not mark it as seen.
@@ -90,6 +119,7 @@ python -m unittest discover -s tests -t . -v
 
 `tests/test_units.py` covers SRT formatting, LLM JSON parsing, Whisper retry
 handling, the local highlighter, upload request flow, cookie/proxy diagnostics and
-monitor backfill. `tests/test_pipeline.py` runs `process_video` end to end and
-asserts the uploaded file is an H.264 9:16 video with AAC audio of the requested
-duration.
+monitor backfill. `tests/test_thirdparty.py` covers Piped/Cobalt stream picking,
+downloads and the third-party-first fallback order. `tests/test_pipeline.py` runs
+`process_video` end to end and asserts the uploaded file is an H.264 9:16 video
+with AAC audio of the requested duration.

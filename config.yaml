@@ -7,6 +7,18 @@ force_video_url: ""
 
 download_height: 1080
 
+# Third-party download sources: the video comes from someone else's server, so
+# YouTube sees that server's IP and never asks the runner to sign in.
+# Order tried: cobalt_api_url (if set) -> ytagent cobalt_community -> Piped instances.
+# Set thirdparty_first: false to try yt-dlp with cookies/POT first instead.
+download:
+  thirdparty_first: true
+  piped_instances:
+    - "https://api.piped.private.coffee"
+    - "https://pipedapi.ducks.party"
+  cobalt_api_url: ""
+  cobalt_api_key: ""
+
 clip:
   min_duration: 18
   max_duration: 58
