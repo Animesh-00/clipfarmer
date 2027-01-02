@@ -379,6 +379,11 @@ def discover(
     ),
     order: str = typer.Option("viewCount", "--order", help="Search order: viewCount or relevance (also date/rating)."),
     include_shorts: bool = typer.Option(False, "--include-shorts", help="Include Shorts (<=60s) as candidates."),
+    license_filter: Optional[str] = typer.Option(
+        None,
+        "--license",
+        help="Only return videos with this license: creativeCommon (auto default), any, or youtube.",
+    ),
     output: Path = typer.Option(Path("candidates.json"), "--output", "-o", help="Where to write candidates JSON."),
     json_only: bool = typer.Option(False, "--json", help="Print the full candidates JSON to stdout."),
 ) -> None:
@@ -392,6 +397,10 @@ def discover(
     max_dur = float(max_duration) if max_duration is not None else float(settings.max_source_duration_sec)
     if max_dur < min_duration:
         _fail("--max-duration must be >= --min-duration")
+    try:
+        resolved_license = discovery.resolve_license_filter(settings, explicit=license_filter)
+    except ConfigError as exc:
+        _fail(str(exc))
 
     client = YouTubeClient.from_settings(settings)
     now = utils.utcnow()
@@ -406,6 +415,7 @@ def discover(
             max_duration=max_dur,
             order=order,
             include_shorts=bool(include_shorts or settings.include_shorts),
+            license_filter=resolved_license,
             now=now,
         )
     except MissingApiKeyError as exc:
@@ -428,6 +438,7 @@ def discover(
             "max_duration": max_dur,
             "order": order,
             "include_shorts": bool(include_shorts or settings.include_shorts),
+            "license_filter": resolved_license,
         },
         generated_at=now,
     )
@@ -616,6 +627,11 @@ def run(
     ),
     order: str = typer.Option("viewCount", "--order", help="Search order: viewCount or relevance (also date/rating)."),
     include_shorts: bool = typer.Option(False, "--include-shorts", help="Include Shorts (<=60s) as candidates."),
+    license_filter: Optional[str] = typer.Option(
+        None,
+        "--license",
+        help="Only return videos with this license: creativeCommon (auto default), any, or youtube.",
+    ),
     i_have_rights: bool = typer.Option(
         False, "--i-have-rights", help="Confirm you own or have permission to use every discovered candidate."
     ),
@@ -640,6 +656,12 @@ def run(
     max_dur = float(max_duration) if max_duration is not None else float(settings.max_source_duration_sec)
     if max_dur < min_duration:
         _fail("--max-duration must be >= --min-duration")
+    try:
+        resolved_license = discovery.resolve_license_filter(
+            settings, explicit=license_filter, user_confirmed=bool(i_have_rights)
+        )
+    except ConfigError as exc:
+        _fail(str(exc))
 
     client = YouTubeClient.from_settings(settings)
     now = utils.utcnow()
@@ -654,6 +676,7 @@ def run(
             max_duration=max_dur,
             order=order,
             include_shorts=bool(include_shorts or settings.include_shorts),
+            license_filter=resolved_license,
             now=now,
         )
     except (MissingApiKeyError, QuotaExceededError, YouTubeError) as exc:
@@ -672,6 +695,7 @@ def run(
             "max_duration": max_dur,
             "order": order,
             "include_shorts": bool(include_shorts or settings.include_shorts),
+            "license_filter": resolved_license,
         },
         generated_at=now,
     )
