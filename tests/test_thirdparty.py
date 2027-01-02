@@ -181,6 +181,79 @@ class CobaltTests(unittest.TestCase):
         self.assertIn("error.api.auth.jwt.missing", str(ctx.exception))
 
 
+class CobaltCommunityTests(unittest.TestCase):
+    RELAY_ERR = FakeStream(json_data={
+        "status": "error",
+        "error": {"code": "relay.all_instances_failed",
+                  "context": {"message": "All configured instances failed",
+                              "attempts": ["a: error.api.youtube.login"]}},
+    }, status=502)
+    RELAY_TUNNEL = FakeStream(json_data={
+        "status": "tunnel", "url": "https://nuko-c.example/tunnel?id=1"})
+    JWT_ERR = FakeStream(json_data={
+        "status": "error", "error": {"code": "error.api.auth.jwt.missing"}}, status=400)
+
+    def test_retries_until_relay_answers(self):
+        posted = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            posted.append((url, json["videoQuality"]))
+            if len(posted) < 4:
+                return self.RELAY_ERR
+            return self.RELAY_TUNNEL
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", side_effect=fake_post), \
+                 mock.patch.object(thirdparty.requests, "get",
+                                   return_value=FakeStream(body=MP4_BYTES)), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda *_: None), \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                path = thirdparty.download_cobalt_community(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    ["https://relay.example"], rounds=3, delay=0)
+            self.assertEqual(path, os.path.join(d, "source.mp4"))
+            self.assertEqual(os.path.getsize(path), len(MP4_BYTES))
+        self.assertEqual(len(posted), 4)
+        self.assertEqual([q for _, q in posted], ["720", "480", "360", "720"])
+        self.assertIn("Cobalt community round 2/3", log.getvalue())
+        self.assertIn("answered (q=720)", log.getvalue())
+
+    def test_jwt_instance_is_skipped_after_first_refusal(self):
+        calls = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            calls.append(url)
+            if "jwt.example" in url:
+                return self.JWT_ERR
+            return self.RELAY_TUNNEL
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", side_effect=fake_post), \
+                 mock.patch.object(thirdparty.requests, "get",
+                                   return_value=FakeStream(body=MP4_BYTES)), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda *_: None), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                thirdparty.download_cobalt_community(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    ["https://jwt.example", "https://plain.example"], rounds=3, delay=0)
+        jwt_calls = [c for c in calls if "jwt.example" in c]
+        self.assertEqual(len(jwt_calls), 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_raises_after_all_rounds_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post",
+                                   return_value=self.RELAY_ERR), \
+                 mock.patch.object(thirdparty.time, "sleep", lambda *_: None), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    thirdparty.download_cobalt_community(
+                        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                        ["https://relay.example"], rounds=2, delay=0)
+        self.assertIn("cobalt community failed", str(ctx.exception))
+        self.assertIn("relay.all_instances_failed", str(ctx.exception))
+
+
 class DownloadOrderTests(unittest.TestCase):
     def setUp(self):
         self._cfg = config.CFG.get("download")
@@ -245,24 +318,42 @@ class DownloadOrderTests(unittest.TestCase):
             "piped_instances": ["https://a.example"],
             "cobalt_api_url": "https://cobalt.example",
             "cobalt_api_key": "k",
+            "cobalt_instances": ["https://c1.example", "https://c2.example"],
+            "cobalt_rounds": 5,
         }
         env = {k: v for k, v in os.environ.items()
-               if k not in ("PIPED_INSTANCES", "COBALT_API_URL", "COBALT_API_KEY")}
+               if k not in ("PIPED_INSTANCES", "COBALT_API_URL", "COBALT_API_KEY",
+                            "COBALT_INSTANCES")}
         with mock.patch.dict(os.environ, env, clear=True):
             s = media._thirdparty_settings()
         self.assertEqual(s["instances"], ["https://a.example"])
         self.assertEqual(s["cobalt_url"], "https://cobalt.example")
+        self.assertEqual(s["cobalt_instances"], ["https://c1.example", "https://c2.example"])
+        self.assertEqual(s["cobalt_rounds"], 5)
         with mock.patch.dict(os.environ, {**env, "PIPED_INSTANCES": "https://b.example,https://c.example",
-                                          "COBALT_API_URL": "https://env-cobalt.example"}):
+                                          "COBALT_API_URL": "https://env-cobalt.example",
+                                          "COBALT_INSTANCES": "https://env1.example,https://env2.example"}):
             s = media._thirdparty_settings()
         self.assertEqual(s["instances"], ["https://b.example", "https://c.example"])
         self.assertEqual(s["cobalt_url"], "https://env-cobalt.example")
+        self.assertEqual(s["cobalt_instances"], ["https://env1.example", "https://env2.example"])
 
-    def test_thirdparty_download_chain_cobalt_fails_then_ytagent(self):
+    def test_thirdparty_settings_defaults_to_community_cobalt(self):
+        config.CFG["download"] = {"thirdparty_first": True}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("PIPED_INSTANCES", "COBALT_API_URL", "COBALT_API_KEY",
+                            "COBALT_INSTANCES")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            s = media._thirdparty_settings()
+        self.assertEqual(s["cobalt_instances"], thirdparty.DEFAULT_COBALT_INSTANCES)
+        self.assertEqual(s["cobalt_rounds"], 3)
+
+    def test_thirdparty_download_chain_cobalt_then_community_then_piped(self):
         config.CFG["download"] = {
             "thirdparty_first": True,
-            "piped_instances": [],
+            "piped_instances": ["https://piped.example"],
             "cobalt_api_url": "https://cobalt.example",
+            "cobalt_instances": ["https://community.example"],
         }
         calls = []
 
@@ -270,18 +361,44 @@ class DownloadOrderTests(unittest.TestCase):
             calls.append("cobalt")
             raise RuntimeError("cobalt down")
 
-        def fake_ytagent(url, out_dir, method=None):
-            calls.append(f"ytagent:{method}")
+        def fake_community(url, out_dir, instances=None, rounds=3, **k):
+            calls.append(f"community:{instances[0]}:r{rounds}")
+            raise RuntimeError("community down")
+
+        def fake_piped(url, out_dir, instances, **k):
+            calls.append(f"piped:{instances[0]}")
             return self._fake_source(out_dir)
 
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(thirdparty, "download_cobalt", side_effect=fake_cobalt), \
-                 mock.patch.object(media.shutil, "which", return_value="/usr/bin/ytagent"), \
-                 mock.patch.object(media, "_ytagent_download", side_effect=fake_ytagent), \
+                 mock.patch.object(thirdparty, "download_cobalt_community", side_effect=fake_community), \
+                 mock.patch.object(thirdparty, "download_piped", side_effect=fake_piped), \
                  contextlib.redirect_stdout(io.StringIO()):
                 path = media._thirdparty_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
             self.assertTrue(os.path.exists(path))
-        self.assertEqual(calls, ["cobalt", "ytagent:cobalt_community"])
+        self.assertEqual(calls, ["cobalt", "community:https://community.example:r3",
+                                 "piped:https://piped.example"])
+
+    def test_thirdparty_download_community_success_skips_piped(self):
+        config.CFG["download"] = {
+            "thirdparty_first": True,
+            "piped_instances": ["https://piped.example"],
+            "cobalt_api_url": "",
+            "cobalt_instances": ["https://community.example"],
+            "cobalt_rounds": 2,
+        }
+
+        def fake_community(url, out_dir, instances=None, rounds=3, **k):
+            self.assertEqual(rounds, 2)
+            return self._fake_source(out_dir)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty, "download_cobalt_community", side_effect=fake_community), \
+                 mock.patch.object(thirdparty, "download_piped",
+                                   side_effect=AssertionError("piped must not run")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                path = media._thirdparty_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
+            self.assertTrue(os.path.exists(path))
 
 
 if __name__ == "__main__":
