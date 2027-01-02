@@ -1,6 +1,6 @@
 channels:
-  - handle: "MrBeast"
-    name: "MrBeast"
+  - handle: "HydraSZN"
+    name: "HydraSZN"
 
 # Set this to a direct YouTube URL to force-process one specific long video immediately (leave "" normally)
 force_video_url: ""
@@ -89,6 +89,6 @@ upload:
   description_footer: "\n\nFull video: {source_url}\nChannel: https://www.youtube.com/@theusernameistakenbutiamnot"
 
 run:
-  max_videos_per_run: 1
+  max_videos_per_run: 100
   max_total_clips: 1
   first_run_backfill: true
