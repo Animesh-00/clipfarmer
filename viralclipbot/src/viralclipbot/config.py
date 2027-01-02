@@ -121,6 +121,38 @@ def normalize_license_filter(value: object) -> str:
     return alias
 
 
+DURATION_FILTERS = ("any", "short", "medium", "long")
+_DURATION_ALIASES = {
+    "": "",
+    "auto": "",
+    "any": "any",
+    "short": "short",
+    "shorts": "short",
+    "medium": "medium",
+    "long": "long",
+    "longform": "long",
+    "long-form": "long",
+    "long_form": "long",
+}
+
+
+def normalize_duration_filter(value: object) -> str:
+    """Normalise a YouTube search duration filter ('' means auto).
+
+    Accepted values: any, short (<4 min), medium (4-20 min), long (>20 min).
+    Raises ConfigError for anything else.
+    """
+    raw = str(value or "").strip()
+    if raw in DURATION_FILTERS:
+        return raw
+    alias = _DURATION_ALIASES.get(raw.lower())
+    if alias is None:
+        raise ConfigError(
+            f"unsupported duration filter {raw!r}; use short, medium, long, or any"
+        )
+    return alias
+
+
 def _parse_list(raw: str) -> frozenset[str]:
     items = []
     for chunk in raw.replace("\n", ",").split(","):
@@ -157,6 +189,7 @@ class Settings:
     allowed_channel_ids: frozenset[str] = frozenset()
     allow_creative_commons: bool = True
     search_license: str = ""
+    search_duration: str = ""
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
     ytdlp_bin: str = "yt-dlp"
@@ -217,6 +250,7 @@ class Settings:
             allowed_channel_ids=_parse_list(_get(source, "ALLOWED_CHANNEL_IDS")),
             allow_creative_commons=_parse_bool(source.get("ALLOW_CREATIVE_COMMONS"), True),
             search_license=normalize_license_filter(_get(source, "SEARCH_LICENSE")),
+            search_duration=normalize_duration_filter(_get(source, "SEARCH_DURATION")),
             ffmpeg_bin=_get(source, "FFMPEG_BIN", "ffmpeg") or "ffmpeg",
             ffprobe_bin=_get(source, "FFPROBE_BIN", "ffprobe") or "ffprobe",
             ytdlp_bin=_get(source, "YTDLP_BIN", "yt-dlp") or "yt-dlp",
@@ -234,6 +268,8 @@ class Settings:
             errors.append("MAX_SOURCE_DURATION_SEC must be >= CLIP_MAX_SEC")
         if self.search_license not in ("", *LICENSE_FILTERS):
             errors.append("SEARCH_LICENSE must be one of: creativeCommon, any, youtube")
+        if self.search_duration not in ("", *DURATION_FILTERS):
+            errors.append("SEARCH_DURATION must be one of: short, medium, long, any")
         if self.target_width % 2 or self.target_height % 2:
             errors.append("TARGET_WIDTH and TARGET_HEIGHT must be even numbers for H.264/yuv420p")
         if self.target_width >= self.target_height:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import utils
-from .config import Settings, normalize_license_filter
+from .config import Settings, normalize_duration_filter, normalize_license_filter
 
 
 class YouTubeError(RuntimeError):
@@ -215,18 +215,22 @@ class YouTubeClient:
         published_after: str | None = None,
         order: str = "viewCount",
         video_license: str | None = None,
+        video_duration: str | None = None,
     ) -> list[str]:
         """Search YouTube and return up to `max_results` video ids.
 
         `published_after` is an RFC3339 timestamp (already computed from offsets).
         `video_license` uses the official search.list `videoLicense` filter:
         "creativeCommon", "youtube", or "any"/None for an unfiltered search.
+        `video_duration` uses the official search.list `videoDuration` filter:
+        "short" (<4 min), "medium" (4-20 min), "long" (>20 min), or "any"/None.
         """
         if not query or not query.strip():
             raise ValueError("query must not be empty")
         if order not in {"viewCount", "relevance", "date", "rating"}:
             raise ValueError(f"unsupported order: {order}")
         video_license = normalize_license_filter(video_license)
+        video_duration = normalize_duration_filter(video_duration)
         max_results = max(1, int(max_results))
         key = utils.sha256_key(
             "search",
@@ -235,6 +239,7 @@ class YouTubeClient:
             published_after or "",
             order,
             video_license,
+            video_duration,
         )
         cached = self._cache_get(key)
         if isinstance(cached, list):
@@ -256,6 +261,8 @@ class YouTubeClient:
                 params["publishedAfter"] = published_after
             if video_license not in ("", "any"):
                 params["videoLicense"] = video_license
+            if video_duration not in ("", "any"):
+                params["videoDuration"] = video_duration
             if page_token:
                 params["pageToken"] = page_token
             response = self._request("search", "list", params)
