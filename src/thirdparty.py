@@ -341,14 +341,18 @@ def download_cobalt_community(url, out_dir, instances=None,
             try:
                 data = _cobalt_request(base, url, q, timeout=timeout, meta=meta)
             except Exception as e:
-                errors.append(f"{base} q={q}: {str(e)[:100]}")
+                msg = str(e)[:100]
+                errors.append(f"{base} q={q}: {msg}")
+                print(f"[media] ✖ Cobalt {base} q={q}: {msg}", flush=True)
                 continue
             _note_quota(quota, host, meta.get("headers"), meta.get("status"))
             stream_url = _cobalt_stream_url(data)
             if not stream_url:
                 err = data.get("error") or {}
                 code = str(err.get("code") if isinstance(err, dict) else err)
-                errors.append(f"{base} q={q}: {_cobalt_error_text(data, meta.get('status'))}")
+                msg = _cobalt_error_text(data, meta.get("status"))
+                errors.append(f"{base} q={q}: {msg}")
+                print(f"[media] ✖ Cobalt {base} q={q}: {msg[:140]}", flush=True)
                 if "jwt" in code or "auth" in code or "turnstile" in code:
                     dead[base] = code
                 continue
