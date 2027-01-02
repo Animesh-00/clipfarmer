@@ -315,7 +315,7 @@ def _ytdlp_download(url, out_dir, allow_thirdparty_fallback=False):
             print("[media] cookie login check: could not verify (network/blocked)", flush=True)
         base += ["--cookies", cookie_file]
     else:
-        print("[media] ⚠️ no cookies.txt — datacenter IPs usually fail YouTube's bot check without account cookies (YT_COOKIES secret)", flush=True)
+        print("[media] no cookies.txt — using the PO token provider (no sign-in needed)", flush=True)
 
     proxy = _proxy()
     if proxy:
@@ -330,7 +330,9 @@ def _ytdlp_download(url, out_dir, allow_thirdparty_fallback=False):
         print("[media] POT provider reachable at 127.0.0.1:4416", flush=True)
 
     last_err = ""
-    for client in ["web", "android_vr", "ios", "tv"]:
+    # web_safari/web use the local bgutil PO token provider and work without
+    # account cookies; the rest are lighter clients tried afterwards
+    for client in ["web_safari", "web", "tv", "android_vr", "ios"]:
         print(f"[media] ▶ trying yt-dlp client={client}", flush=True)
         try:
             code, tail, elapsed = _run_streaming(
@@ -362,14 +364,22 @@ def _ytdlp_download(url, out_dir, allow_thirdparty_fallback=False):
 
 
 def _fallback_after_ytdlp(url, out_dir, allow_thirdparty_fallback=False):
+    # ytagent bootstraps its own PO token provider, so it can work without
+    # cookies. Public relays are the last resort (they are usually dead).
+    yt_err = None
+    try:
+        return _ytagent_download(url, out_dir)
+    except Exception as e:
+        yt_err = e
+        print(f"[media] ⚠️ ytagent failed ({str(e)[:160]})", flush=True)
     if allow_thirdparty_fallback:
         try:
-            print("[media] ▶ yt-dlp failed — trying third-party download sources", flush=True)
+            print("[media] ▶ yt-dlp and ytagent failed — trying third-party download sources", flush=True)
             _thirdparty_download(url, out_dir)
             return _finish_source(out_dir)
         except Exception as e:
             print(f"[media] ⚠️ third-party sources failed too ({str(e)[:200]})", flush=True)
-    return _ytagent_download(url, out_dir)
+    raise yt_err
 
 def extract_audio_chunks(video_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
