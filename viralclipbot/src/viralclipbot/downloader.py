@@ -17,6 +17,27 @@ class DownloadError(RuntimeError):
     """Raised when a permitted download could not be completed."""
 
 
+class BotCheckError(DownloadError):
+    """YouTube refused the download with a sign-in / bot check.
+
+    This is an IP-level refusal (common on GitHub-hosted runners and other
+    datacenter networks). ViralClipBot never retries it with cookies, tokens,
+    or other workarounds.
+    """
+
+
+_BOT_CHECK_TEXT = (
+    "not a bot",
+    "sign in to confirm",
+    "bot check",
+)
+
+
+def _is_bot_check_text(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _BOT_CHECK_TEXT)
+
+
 def video_download_dir(video_id: str, settings: Settings) -> Path:
     return Path(settings.download_dir) / utils.safe_slug(video_id)
 
@@ -97,6 +118,14 @@ def download_video(
     try:
         utils.run_command(cmd, timeout=timeout)
     except utils.CommandError as exc:
+        if _is_bot_check_text(str(exc)):
+            raise BotCheckError(
+                f"yt-dlp was refused by YouTube's bot check for {video_id} "
+                "('Sign in to confirm you're not a bot'). This is an IP-level block, "
+                "common on GitHub-hosted runners and other datacenter networks. "
+                "ViralClipBot will not bypass it (no cookies, tokens, or workarounds). "
+                "Run ViralClipBot on your own computer or a self-hosted GitHub runner."
+            ) from exc
         hint = (
             "If YouTube asked for a sign-in or bot check, do not bypass it — use a video "
             "whose download is openly available. YouTube often blocks downloads from "
