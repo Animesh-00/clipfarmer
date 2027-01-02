@@ -1,0 +1,288 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from src import config, media, thirdparty
+
+
+class FakeStream:
+    def __init__(self, body=b"", headers=None, status=200, json_data=None):
+        self._body = body
+        self.headers = headers or {}
+        self.status_code = status
+        self._json = json_data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        if self._json is None:
+            raise ValueError("not json")
+        return self._json
+
+    def iter_content(self, chunk_size=1):
+        for i in range(0, len(self._body), chunk_size):
+            yield self._body[i:i + chunk_size]
+
+
+MP4_BYTES = b"\x00" * 120_000
+
+
+def _piped_info():
+    return {
+        "title": "Test video",
+        "videoStreams": [
+            {"itag": -1, "quality": "LBRY", "mimeType": "video/mp4",
+             "videoOnly": False, "url": "https://player.odycdn.com/mirror.mp4"},
+            {"itag": 18, "quality": "360p", "mimeType": "video/mp4",
+             "videoOnly": False, "url": "https://proxy.example/videoplayback?itag=18"},
+            {"itag": 22, "quality": "720p", "mimeType": "video/mp4",
+             "videoOnly": False, "url": "https://proxy.example/videoplayback?itag=22"},
+        ],
+        "audioStreams": [],
+    }
+
+
+class VideoIdTests(unittest.TestCase):
+    def test_watch_short_and_shortlink_urls(self):
+        self.assertEqual(thirdparty.video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                         "dQw4w9WgXcQ")
+        self.assertEqual(thirdparty.video_id("https://www.youtube.com/shorts/abcDEF12345"),
+                         "abcDEF12345")
+        self.assertEqual(thirdparty.video_id("https://youtu.be/dQw4w9WgXcQ?t=10"),
+                         "dQw4w9WgXcQ")
+        self.assertEqual(thirdparty.video_id("https://www.youtube.com/live/dQw4w9WgXcQ"),
+                         "dQw4w9WgXcQ")
+        self.assertIsNone(thirdparty.video_id("https://example.com/not-a-video"))
+
+
+class PipedTests(unittest.TestCase):
+    def test_pick_prefers_highest_youtube_muxed_ignoring_lbry_mirror(self):
+        vurl, aurl, label = thirdparty.pick_piped_stream(_piped_info())
+        self.assertEqual(vurl, "https://proxy.example/videoplayback?itag=22")
+        self.assertIsNone(aurl)
+        self.assertEqual(label, "720p muxed")
+
+    def test_pick_respects_max_height(self):
+        vurl, _, _ = thirdparty.pick_piped_stream(_piped_info(), max_height=480)
+        self.assertEqual(vurl, "https://proxy.example/videoplayback?itag=18")
+
+    def test_pick_adaptive_video_plus_audio(self):
+        info = {
+            "videoStreams": [
+                {"itag": 137, "quality": "1080p", "mimeType": "video/mp4",
+                 "videoOnly": True, "url": "https://proxy.example/v137"},
+            ],
+            "audioStreams": [
+                {"itag": 139, "mimeType": "audio/mp4", "bitrate": 48000,
+                 "url": "https://proxy.example/a139"},
+                {"itag": 140, "mimeType": "audio/mp4", "bitrate": 128000,
+                 "url": "https://proxy.example/a140"},
+            ],
+        }
+        vurl, aurl, label = thirdparty.pick_piped_stream(info)
+        self.assertEqual(vurl, "https://proxy.example/v137")
+        self.assertEqual(aurl, "https://proxy.example/a140")
+        self.assertIn("adaptive", label)
+
+    def test_pick_returns_none_when_only_mirror_streams(self):
+        info = _piped_info()
+        info["videoStreams"] = [info["videoStreams"][0]]
+        self.assertIsNone(thirdparty.pick_piped_stream(info))
+
+    def test_download_piped_falls_through_dead_instance(self):
+        calls = []
+
+        def fake_get(url, headers=None, timeout=None, stream=None, proxies=None):
+            calls.append(url)
+            if "dead.example" in url:
+                raise RuntimeError("connection refused")
+            if url.endswith("/streams/dQw4w9WgXcQ"):
+                return FakeStream(json_data=_piped_info(), status=200)
+            return FakeStream(body=MP4_BYTES, headers={"Content-Length": str(len(MP4_BYTES))})
+
+        with tempfile.TemporaryDirectory() as d:
+            log = io.StringIO()
+            with mock.patch.object(thirdparty.requests, "get", side_effect=fake_get), \
+                 contextlib.redirect_stdout(log):
+                path = thirdparty.download_piped(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    ["https://dead.example", "https://live.example"])
+            self.assertEqual(path, os.path.join(d, "source.mp4"))
+            self.assertEqual(os.path.getsize(path), len(MP4_BYTES))
+        self.assertTrue(calls[0].startswith("https://dead.example/"))
+        self.assertTrue(calls[1].startswith("https://live.example/"))
+        self.assertIn("dead.example", log.getvalue())
+        self.assertIn("third-party (Piped) ready", log.getvalue())
+
+    def test_download_piped_raises_when_all_instances_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "get",
+                                   side_effect=RuntimeError("blocked")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    thirdparty.download_piped(
+                        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                        ["https://a.example", "https://b.example"])
+        self.assertIn("all Piped instances failed", str(ctx.exception))
+
+
+class CobaltTests(unittest.TestCase):
+    def test_download_cobalt_tunnel(self):
+        posted = {}
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            posted["url"] = url
+            posted["json"] = json
+            posted["headers"] = headers
+            return FakeStream(json_data={"status": "tunnel",
+                                         "url": "https://cobalt.example/tunnel?id=1"},
+                              status=200)
+
+        def fake_get(url, **kwargs):
+            self.assertEqual(url, "https://cobalt.example/tunnel?id=1")
+            return FakeStream(body=MP4_BYTES)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", side_effect=fake_post), \
+                 mock.patch.object(thirdparty.requests, "get", side_effect=fake_get), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                path = thirdparty.download_cobalt(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                    "https://cobalt.example", api_key="k1")
+            self.assertEqual(path, os.path.join(d, "source.mp4"))
+            self.assertEqual(os.path.getsize(path), len(MP4_BYTES))
+        self.assertEqual(posted["url"], "https://cobalt.example/")
+        self.assertEqual(posted["headers"]["Authorization"], "Api-Key k1")
+        self.assertEqual(posted["json"]["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_download_cobalt_reports_error_code(self):
+        resp = FakeStream(json_data={"status": "error",
+                                     "error": {"code": "error.api.auth.jwt.missing"}},
+                          status=400)
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty.requests, "post", return_value=resp), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    thirdparty.download_cobalt(
+                        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", d,
+                        "https://api.cobalt.tools")
+        self.assertIn("error.api.auth.jwt.missing", str(ctx.exception))
+
+
+class DownloadOrderTests(unittest.TestCase):
+    def setUp(self):
+        self._cfg = config.CFG.get("download")
+        config.CFG["download"] = {"thirdparty_first": True}
+
+    def tearDown(self):
+        if self._cfg is None:
+            config.CFG.pop("download", None)
+        else:
+            config.CFG["download"] = self._cfg
+
+    def _fake_source(self, out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+        p = os.path.join(out_dir, "source.mp4")
+        with open(p, "wb") as f:
+            f.write(MP4_BYTES)
+        return p
+
+    def test_thirdparty_is_tried_first_and_skips_ytdlp(self):
+        def fake_tp(url, out_dir):
+            return self._fake_source(out_dir)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(media, "_thirdparty_download", side_effect=fake_tp) as tp, \
+                 mock.patch.object(media, "_ytdlp_download",
+                                   side_effect=AssertionError("yt-dlp must not run")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                path = media.download_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(tp.call_count, 1)
+
+    def test_falls_back_to_ytdlp_when_all_thirdparty_fail(self):
+        def fake_ytdlp(url, out_dir, allow_thirdparty_fallback=False):
+            return self._fake_source(out_dir)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(media, "_thirdparty_download",
+                                   side_effect=RuntimeError("piped,cobalt down")), \
+                 mock.patch.object(media, "_ytdlp_download", side_effect=fake_ytdlp) as yt, \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                path = media.download_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(yt.call_count, 1)
+        self.assertIn("all third-party sources failed", log.getvalue())
+
+    def test_thirdparty_first_false_uses_ytdlp_first(self):
+        config.CFG["download"] = {"thirdparty_first": False}
+
+        def fake_tp(url, out_dir):
+            return self._fake_source(out_dir)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(media, "_ytdlp_download",
+                                   side_effect=AssertionError("yt-dlp should be first")), \
+                 mock.patch.object(media, "_thirdparty_download", side_effect=fake_tp):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(AssertionError):
+                        media.download_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
+
+    def test_thirdparty_settings_read_config_and_env(self):
+        config.CFG["download"] = {
+            "piped_instances": ["https://a.example"],
+            "cobalt_api_url": "https://cobalt.example",
+            "cobalt_api_key": "k",
+        }
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("PIPED_INSTANCES", "COBALT_API_URL", "COBALT_API_KEY")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            s = media._thirdparty_settings()
+        self.assertEqual(s["instances"], ["https://a.example"])
+        self.assertEqual(s["cobalt_url"], "https://cobalt.example")
+        with mock.patch.dict(os.environ, {**env, "PIPED_INSTANCES": "https://b.example,https://c.example",
+                                          "COBALT_API_URL": "https://env-cobalt.example"}):
+            s = media._thirdparty_settings()
+        self.assertEqual(s["instances"], ["https://b.example", "https://c.example"])
+        self.assertEqual(s["cobalt_url"], "https://env-cobalt.example")
+
+    def test_thirdparty_download_chain_cobalt_fails_then_ytagent(self):
+        config.CFG["download"] = {
+            "thirdparty_first": True,
+            "piped_instances": [],
+            "cobalt_api_url": "https://cobalt.example",
+        }
+        calls = []
+
+        def fake_cobalt(*a, **k):
+            calls.append("cobalt")
+            raise RuntimeError("cobalt down")
+
+        def fake_ytagent(url, out_dir, method=None):
+            calls.append(f"ytagent:{method}")
+            return self._fake_source(out_dir)
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(thirdparty, "download_cobalt", side_effect=fake_cobalt), \
+                 mock.patch.object(media.shutil, "which", return_value="/usr/bin/ytagent"), \
+                 mock.patch.object(media, "_ytagent_download", side_effect=fake_ytagent), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                path = media._thirdparty_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", d)
+            self.assertTrue(os.path.exists(path))
+        self.assertEqual(calls, ["cobalt", "ytagent:cobalt_community"])
+
+
+if __name__ == "__main__":
+    unittest.main()
