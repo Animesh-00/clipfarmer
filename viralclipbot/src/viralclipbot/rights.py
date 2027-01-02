@@ -8,6 +8,8 @@ Rules (checked in this order):
    - failed / rejected / deleted uploads
 2. Allowed if any of:
    - video license is Creative Commons and settings.allow_creative_commons is True
+   - video is a free-licensed (public domain, CC0, CC BY, CC BY-SA) candidate from
+     Archive.org or Wikimedia Commons and settings.allow_creative_commons is True
    - channel_id is in settings.allowed_channel_ids (your channel / allowlist)
    - the user explicitly confirmed rights (`--i-have-rights`)
 3. Everything else is skipped with the log line "Skipped: no download permission".
@@ -20,6 +22,11 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 SKIP_NO_PERMISSION = "Skipped: no download permission"
+
+# Free-licensed open sources (used when YouTube blocks the runner's IP).
+# Only licenses that allow reuse AND modification are accepted.
+FREE_SOURCES = {"archive.org", "commons.wikimedia.org"}
+FREE_LICENSE_FAMILIES = {"publicdomain", "cc0", "cc-by", "cc-by-sa"}
 
 _BLOCKED_PRIVACY = {"private", "membersonly", "members_only", "subscriberonly", "subscriber_only"}
 _BLOCKED_UPLOAD_STATUS = {"failed", "rejected", "deleted"}
@@ -39,7 +46,7 @@ class RightsError(RuntimeError):
 class RightsDecision:
     allowed: bool
     reason: str
-    basis: str  # creative_commons | allowlisted_channel | user_confirmed | blocked_unavailable | no_permission
+    basis: str  # creative_commons | free_license | allowlisted_channel | user_confirmed | blocked_unavailable | no_permission
 
     def __bool__(self) -> bool:  # convenience: `if decision:`
         return self.allowed
@@ -113,6 +120,15 @@ def check_rights(
             allowed=True,
             reason="Allowed: Creative Commons license",
             basis="creative_commons",
+        )
+
+    source = str(video.get("source") or "").strip().lower()
+    family = str(video.get("license_family") or "").strip().lower()
+    if allow_cc and source in FREE_SOURCES and family in FREE_LICENSE_FAMILIES:
+        return RightsDecision(
+            allowed=True,
+            reason=f"Allowed: {family} license on {source}",
+            basis="free_license",
         )
 
     allowed_channels = {

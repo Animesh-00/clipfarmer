@@ -192,6 +192,9 @@ def test_run_stops_immediately_on_youtube_bot_check(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.discovery, "discover_videos", fake_discover)
     monkeypatch.setattr(cli.rights, "check_rights", fake_check)
     monkeypatch.setattr(cli.downloader, "download_video", fake_download)
+    # Auto mode falls back to the free-licensed sources after a bot check;
+    # keep the test offline by making that search return nothing.
+    monkeypatch.setattr(cli.freevideo, "search_free_videos", lambda *a, **k: ([], []))
 
     result = invoke_run(
         tmp_path,
